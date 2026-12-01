@@ -1052,3 +1052,20 @@
 	firmware-name = "qcom/sm8475/adsp.mdt";
 	status = "okay";
 };
+
+/*
+ * PS5169：USB-C DP/USB3 redriver，yudi 运行时 DT i2c@a84000/ps5169@28。
+ * enable GPIO = GPIO58（vendor 属性 mi,ps5169-enable=<&tlmm 58 0>）。
+ * orientation GPIO91 已被 QMP phy 的 port-select 占用，方向改由 pmic-glink
+ * 的 typec_switch 下发，故此处不声明 orientation-gpios。
+ * 第一版仅验证 i2c + enable GPIO + 驱动 probe；DP 模式链路挂接后续再做。
+ */
+&i2c9 {
+	status = "okay";
+
+	ps5169@28 {
+		compatible = "mi,ps5169";
+		reg = <0x28>;
+		enable-gpios = <&tlmm 58 GPIO_ACTIVE_HIGH>;
+	};
+};
