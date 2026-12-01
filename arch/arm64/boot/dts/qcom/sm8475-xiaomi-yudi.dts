@@ -1069,3 +1069,12 @@
 		enable-gpios = <&tlmm 58 GPIO_ACTIVE_HIGH>;
 	};
 };
+
+/* i2c9 属于 QUP1(qupv3_id_1)，其默认 disabled，需一并打开；DMA 用 gpi_dma1 */
+&gpi_dma1 {
+	status = "okay";
+};
+
+&qupv3_id_1 {
+	status = "okay";
+};
