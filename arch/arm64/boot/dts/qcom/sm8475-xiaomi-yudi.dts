@@ -1,179 +1,819 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Copyright (c) 2025, The Linux Foundation. All rights reserved.
- * Copyright (c) 2025, Sophie 'Tyalie' Friedrich <kernel@flowerpot.me>
+ * Xiaomi Pad 6 Max 14 (yudi), SM8475.
+ *
+ * 最小 bring-up 版本：只保证 CPU/时钟/电源/UFS 这条链路，先把存储拉起来，
+ * 让 initramfs 能挂载 logfs 写日志。显示、触摸、音频、USB 留到后续按证据补。
+ *
+ * 板级数据来源（不是从 liuqin 抄的）：
+ *   - 内存大小：ABL 运行时注入 /memory，故此处不写。
+ *   - UFS 供电轨：yudi 运行时 DT
+ *     /soc/rsc@17a00000/rpmh-regulator-ldob5 (等) 下的 regulator-pm8350-l5 等
+ *     vcc=pm8350_l7 (2.5V), vccq=pm8350_l9 (1.2V),
+ *     vdda-phy=pm8350_l5 (0.88V), vdda-pll=pm8350c_l10 (1.2V)。
+ *   - UFS 复位脚：运行时 DT ufshc.reset-gpios = <&tlmm 210 GPIO_ACTIVE_LOW>。
+ *   - splash 帧缓冲：运行时 DT reserved-memory/splash_region
+ *     (0xb8000000, 0x2b00000)，几何 2880x1800/stride 11520 已在本机实测。
  */
+
 /dts-v1/;
 
-#include <dt-bindings/arm/qcom,ids.h>
+#include <dt-bindings/clock/qcom,gcc-sm8450.h>
+#include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
-#include <dt-bindings/leds/common.h>
-#include <dt-bindings/interrupt-controller/irq.h>
 
 #include "sm8475.dtsi"
 #include "pm8350.dtsi"
-#include "pm8350b.dtsi"
 #include "pm8350c.dtsi"
-#include "pm8450.dtsi"
-#include "pmk8350.dtsi"
-#include "pmr735a.dtsi"
 
+/*
+ * ADSP 固件内存：yudi 厂商 DT 的 reserved-memory/adsp_region@9fd00000
+ * 为 0x9fd00000 + 0x3100000，与通用 SM8450 布局不同，先删除再重建。
+ *
+ * 注意：sm8450.dtsi 的 rmtfs_mem 也位于 0x9fd00000（0x280000，且带
+ * qcom,vmid = MSS_MSA）。若只删 adsp_mem 而不删 rmtfs_mem，二者同址会被
+ * dtc 合并成一个节点，ADSP 的 memory-region 会继承 "qcom,rmtfs-mem" 与
+ * vmid 属性，导致 ADSP 固件内存被当作 RMTFS/MSS 区处理。liuqin 同样是显式
+ * 删除 rmtfs_mem 后再重建 adsp_mem，这里保持一致。
+ */
 /delete-node/ &adsp_mem;
 /delete-node/ &rmtfs_mem;
-/delete-node/ &xbl_ramdump_mem;
-/delete-node/ &xbl_sc_mem;
 
 / {
 	model = "Xiaomi Pad 6 Max 14";
 	compatible = "xiaomi,yudi", "qcom,sm8475";
 	chassis-type = "tablet";
 
-	aliases {
-		hsuart0 = &uart20;
-		serial0 = &uart7;
-	};
-
 	chosen {
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
 
-		bootargs = "PMOS_NOSPLASH dyndbg=\"module phy_qcom_qmp_pcie +pmf\" earlycon clk_ignore_unused pd_ignore_unused console=tty0";
-	};
+		/*
+		 * 面板是唯一可用的早期日志通道。四段缺一不可，详见
+		 * drivers/tty/serial/earlycon-simplefb.c 的文件头注释。
+		 */
+		bootargs = "earlycon=simplefb keep_bootcon console=tty0 initcall_blacklist=simplefb_driver_init ignore_loglevel loglevel=8 clk_ignore_unused pd_ignore_unused rootwait hung_task_panic=1 softlockup_panic=1 panic=0";
 
-
-	gpio-keys {
-		compatible = "gpio-keys";
-
-		pinctrl-0 = <&vol_up_n>;
-		pinctrl-names = "default";
-
-		key-volume-up {
-			label = "Volume Up";
-			linux,code = <KEY_VOLUMEUP>;
-			gpios = <&pm8350_gpios 6 GPIO_ACTIVE_LOW>;
-			debounce-interval = <32>;
-			linux,can-disable;
-			wakeup-source;
-		};
-	};
-
-	reserved-memory {
-		adsp_mem: memory@9fd00000 {
-			reg = <0x0 0x9fd00000 0x0 0x3100000>;
-			no-map;
-		};
-
-		xbl_ramdump_mem: memory@a6b80000 {
-			reg = <0x0 0xa6b80000 0x0 0x280000>;
-			no-map;
-		};
-
-		ramoops@a7000000 {
-			compatible = "ramoops";
-			reg = <0x0 0xa7000000 0x0 0x400000>;
-
-			record-size = <0x200000>;
-			pmsg-size = <0x200000>;
-			console-size = <0x200000>;
-			no-map;
-		};
-
-		rmtfs_mem: memory@f8700000 {
-			compatible = "qcom,rmtfs-mem";
-			reg = <0x0 0xf8700000 0x0 0x280000>;
-			no-map;
-
-			qcom,client-id = <1>;
-			qcom,vmid = <QCOM_SCM_VMID_MSS_MSA>;
-		};
-
-
-		splash_region@b8000000 {
+		framebuffer: framebuffer@b8000000 {
+			compatible = "simple-framebuffer";
 			reg = <0x0 0xb8000000 0x0 0x2b00000>;
-			no-map;
+			width = <2880>;
+			height = <1800>;
+			stride = <(2880 * 4)>;
+			format = "a8r8g8b8";
+
+			clocks = <&gcc GCC_DISP_HF_AXI_CLK>;
+		};
+	};
+};
+
+/* UFS 用到的四条轨，电压范围取自 yudi 运行时 DT 对应 regulator 节点。 */
+&apps_rsc {
+	regulators-0 {
+		compatible = "qcom,pm8350-rpmh-regulators";
+		qcom,pmic-id = "b";
+
+		/* eUSB2 repeater 1.8V 供电：运行时 DT pm8350_s10 = 1.8V 固定 */
+		vreg_s10b_1p8: smps10 {
+			regulator-name = "vreg_s10b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/*
+		 * USB3/DP combo PHY 的 PLL 供电：厂商运行时 DT
+		 * ssphy@88e8000 的 vdd-supply = 0x234 = regulator-pm8350-l1
+		 * （0xcaa30~0xe09c0 = 0.83~0.92V）。主线 QMP combo PHY 的
+		 * vdda-pll-supply 对应这一路；电压范围照抄厂商 DT，避免在
+		 * 早期重新编程共享轨。
+		 */
+		vreg_l1b_0p9: ldo1 {
+			regulator-name = "vreg_l1b_0p9";
+			regulator-min-microvolt = <830000>;
+			regulator-max-microvolt = <920000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* eUSB2 repeater 3.0V 供电：运行时 DT pm8350_l2 = 2.7~3.3V */
+		vreg_l2b_3p0: ldo2 {
+			regulator-name = "vreg_l2b_3p0";
+			regulator-min-microvolt = <2700000>;
+			regulator-max-microvolt = <3300000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/*
+		 * WCN6855 dig 供电（vendor vdd-wlan-dig）：pm8350_s11。
+		 * 注意：这些 PMIC 轨为板级共享，直接改 min/max 会在内核早期
+		 * 重新编程电压并导致启动卡死（v50 实测），因此保持原范围，
+		 * 仅在 WLAN 探测时由 pwrseq 使能。
+		 */
+		vreg_s11b_0p97: smps11 {
+			regulator-name = "vreg_s11b_0p97";
+			regulator-min-microvolt = <382000>;
+			regulator-max-microvolt = <1170000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* WCN6855 rfa2：保留原范围（v50 直接改固定值导致启动卡死） */
+		vreg_s12b_1p35: smps12 {
+			regulator-name = "vreg_s12b_1p35";
+			regulator-min-microvolt = <382000>;
+			regulator-max-microvolt = <2040000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l5b_0p88: ldo5 {
+			regulator-name = "vreg_l5b_0p88";
+			regulator-min-microvolt = <720000>;
+			regulator-max-microvolt = <958000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l7b_2p5: ldo7 {
+			regulator-name = "vreg_l7b_2p5";
+			regulator-min-microvolt = <2400000>;
+			regulator-max-microvolt = <3544000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l9b_1p2: ldo9 {
+			regulator-name = "vreg_l9b_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1304000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 	};
 
-	vph_pwr: vph-pwr-regulator {
-		compatible = "regulator-fixed";
-		regulator-name = "vph_pwr";
-		regulator-min-microvolt = <3700000>;
-		regulator-max-microvolt = <3700000>;
+	regulators-1 {
+		compatible = "qcom,pm8350c-rpmh-regulators";
+		qcom,pmic-id = "c";
 
-		regulator-always-on;
-		regulator-boot-on;
+		/* WCN6855 rfa1：保留原范围 */
+		vreg_s1c_1p9: smps1 {
+			regulator-name = "vreg_s1c_1p9";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2024000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l10c_1p2: ldo10 {
+			regulator-name = "vreg_l10c_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1304000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
 	};
 
-	display_panel_dvdd_buck: display-panel-dvdd-buck {
-		compatible = "regulator-fixed";
-		regulator-name = "display_panel_dvdd_buck";
-		regulator-min-microvolt = <(1300 * 1000)>;
-		regulator-max-microvolt = <(1300 * 1000)>;
-		gpio = <&tlmm 2 GPIO_ACTIVE_HIGH>;
-		enable-active-high;
-		regulator-boot-on;
+	/* PMR735A（pmic-id e）：WCN6855 的 aon 与天线切换供电，范围取自运行时 DT */
+	regulators-3 {
+		compatible = "qcom,pmr735a-rpmh-regulators";
+		qcom,pmic-id = "e";
 
-		regulator-always-on;
+		/* WCN6855 aon：保留原范围（v50 改固定值导致启动卡死） */
+		vreg_s2e_1p0: smps2 {
+			regulator-name = "vreg_s2e_1p0";
+			regulator-min-microvolt = <500000>;
+			regulator-max-microvolt = <1040000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* vendor wlan-ant-switch：pmr735a_l7，2.8V 固定 */
+		vreg_l7e_2p8: ldo7 {
+			regulator-name = "vreg_l7e_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+/*
+ * 早期日志通道（证据均来自本机，不是推测）：
+ *
+ * 1) splash_region
+ *    ABL 的 DisplayDxe 在跳转内核前会查找 /reserved-memory/splash_region，
+ *    找不到就 "Splash region not found in device tree" 并关掉显示与背光，
+ *    这解释了主线 DTB 启动时屏幕全黑。地址/大小取自：
+ *      - dtbo-00 fragment@71 的 splash_region: 0xb8000000 + 0x2b00000
+ *      - 运行时 DT /reserved-memory/splash_region 的 reg（同上）
+ *    节点名必须叫 splash_region，ABL 按名字查找。
+ *
+ * 2) ramoops@0xa7000000
+ *    运行时 DT /reserved-memory/ramoops@0xa7000000：
+ *      reg = <0x0 0xa7000000 0x0 0x400000>
+ *      console-size = <0x200000>, pmsg-size = <0x200000>
+ *    主线 pstore/ramoops 把 console 写进同一块保留内存；重启回 Android 后
+ *    可直接从 /sys/fs/pstore 取出，作为没有 UART、USB 也不可用时的持久日志通道。
+ *    参数必须与 Android 侧完全一致，否则两边的 ramoops 布局不兼容。
+ */
+&reserved_memory {
+	/*
+	 * 不保留 splash_region：保留它会让 ABL 继续扫描输出开机画面，
+	 * 主线 SMMU 清空 boot mappings 后显示控制器持续访存 0xb8xxxxxx，
+	 * 触发大量 arm-smmu context fault，并使 msm-mdss probe 超时(-110)。
+	 * 交给 ABL 关屏，让内核从干净状态初始化 DPU/DSI。
+	 */
+	adsp_mem: memory@9fd00000 {
+		reg = <0x0 0x9fd00000 0x0 0x3100000>;
+		no-map;
 	};
 
-	display_panel_dvdd_ldo: display-panel-dvdd-ldo {
+	ramoops@a7000000 {
+		compatible = "ramoops";
+		reg = <0x0 0xa7000000 0x0 0x400000>;
+		console-size = <0x200000>;
+		pmsg-size = <0x200000>;
+		no-map;
+	};
+};
+
+&ufs_mem_hc {
+	reset-gpios = <&tlmm 210 GPIO_ACTIVE_LOW>;
+
+	vcc-supply = <&vreg_l7b_2p5>;
+	vcc-max-microamp = <1100000>;
+	vccq-supply = <&vreg_l9b_1p2>;
+	vccq-max-microamp = <1200000>;
+
+	status = "okay";
+};
+
+&ufs_mem_phy {
+	vdda-phy-supply = <&vreg_l5b_0p88>;
+	vdda-pll-supply = <&vreg_l10c_1p2>;
+
+	status = "okay";
+};
+
+/*
+ * 显示子系统：m80_42_02_0a 双 DSI 面板。
+ *
+ * 证据来源：厂商 DTBO yudi-hardware/dtb/dtbo/dtbo-40-id0-rev0.dts
+ *   - 面板节点 qcom,mdss_dsi_m80_42_02_0a_dsc_video（第 15806 行起）
+ *   - 供电节点 fragment@108（第 16062-16124 行）
+ *   - 运行态供电表 /proc/device-tree/soc/dsi_panel_pwr_supply_M80
+ *     dvddldo 1.3V / iovdd 1.8V / dvddbuck 1.3V / vsp 5.5V / vsn 5.5V
+ */
+/ {
+	display_panel_dvdd_ldo: regulator-dvdd-ldo {
 		compatible = "regulator-fixed";
 		regulator-name = "display_panel_dvdd_ldo";
-		regulator-min-microvolt = <(1300 * 1000)>;
-		regulator-max-microvolt = <(1300 * 1000)>;
+		regulator-min-microvolt = <1300000>;
+		regulator-max-microvolt = <1300000>;
 		gpio = <&tlmm 93 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
-		regulator-boot-on;
-
-		regulator-always-on;
 	};
 
-	backlight_gpio_regulator_vsp: backlight-gpio-reg-vsp {
+	display_panel_dvdd_buck: regulator-dvdd-buck {
 		compatible = "regulator-fixed";
-		regulator-name = "backlight_gpio_vsp";
-		regulator-min-microvolt = <5500000>;
-		regulator-max-microvolt = <5500000>;
-		regulator-enable-ramp-delay = <233>;
-		gpio = <&tlmm 66 GPIO_ACTIVE_HIGH>;
+		regulator-name = "display_panel_dvdd_buck";
+		regulator-min-microvolt = <1300000>;
+		regulator-max-microvolt = <1300000>;
+		gpio = <&tlmm 2 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
-		regulator-boot-on;
-
-		regulator-always-on;
 	};
 
-	backlight_gpio_regulator_vsn: backlight-gpio-reg-vsn {
+	/*
+	 * CS35L43 的 VA/VP 供电占位。
+	 *
+	 * 证据：
+	 * 1) 厂商运行时 DT（yudi-hardware/device-tree/soc/i2c@880000、
+	 *    i2c@888000 下的 cs35l43@40..43，对应 DTBO fragment@42/43）
+	 *    完全没有 VA-supply / VP-supply，说明这两路电源不是由软件控制的
+	 *    PMIC LDO/BOOST，而是板上硬连的常开电源。
+	 * 2) 厂商 cs35l43_dlkm.ko 的 .rodata 里确实有 "VA"/"VP" 两个名字，
+	 *    probe 以 count=2 调 devm_regulator_bulk_get()，但全模块只导入
+	 *    regulator_bulk_enable/disable，没有 regulator_set_voltage，
+	 *    即驱动只做开关、不调压，与“常开固定电源”一致。
+	 *
+	 * 因此这里不能用某个猜测的 RPMh regulator 去替代；按 liuqin 项目
+	 * 同样的处理方式，用无 GPIO 的 always-on fixed regulator 满足主线
+	 * regulator core 的 bulk_get，电压取数据手册典型值，不代表实测 LDO。
+	 */
+	cs35l43_va: regulator-cs35l43-va {
 		compatible = "regulator-fixed";
-		regulator-name = "backlight_gpio_vsn";
-		regulator-min-microvolt = <5500000>;
-		regulator-max-microvolt = <5500000>;
-		regulator-enable-ramp-delay = <233>;
-		gpio = <&tlmm 53 GPIO_ACTIVE_HIGH>;
-		enable-active-high;
-		regulator-boot-on;
-
+		regulator-name = "cs35l43_va";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
 		regulator-always-on;
+		regulator-boot-on;
 	};
 
+	cs35l43_vp: regulator-cs35l43-vp {
+		compatible = "regulator-fixed";
+		regulator-name = "cs35l43_vp";
+		regulator-min-microvolt = <3700000>;
+		regulator-max-microvolt = <3700000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+};
+
+/*
+ * ktz8866 背光：厂商 DT 有两个实例——/soc/i2c@984000/ktz8866@11
+ * （compatible "ktz8866"）与 /soc/i2c@994000/ktz8866@11（"ktz8866b"）。
+ * GPIO 与引脚号直接来自厂商设备树：hwen=6、enn=53、enp=66、
+ * panelid=75（三者 flags 均为 0）。厂商节点没有 vddpos/vddneg 属性，
+ * 驱动侧按可选电源处理。
+ */
+/* i2c1/i2c5 所在的 QUP wrapper，主线默认 disabled，必须一并使能 */
+&{/soc@0/geniqup@9c0000} {
+	status = "okay";
+};
+
+&i2c1 {
+	status = "okay";
+
+	ktz8866: backlight@11 {
+		compatible = "ktz,ktz8866";
+		reg = <0x11>;
+		hwen-gpios = <&tlmm 6 GPIO_ACTIVE_HIGH>;
+		enn-gpios = <&tlmm 53 GPIO_ACTIVE_HIGH>;
+		enp-gpios = <&tlmm 66 GPIO_ACTIVE_HIGH>;
+		panelid-gpios = <&tlmm 75 GPIO_ACTIVE_HIGH>;
+
+		/*
+		 * 面板 VSP/VSN（±5.5V）由本芯片 LCD bias 电荷泵产生。
+		 * 主线驱动默认不开启这一路，必须显式声明，否则面板无偏压、
+		 * 屏幕不亮（liuqin 同样配置，见 sm8475-xiaomi-liuqin.dts:795）。
+		 */
+		kinetic,enable-lcd-bias;
+
+		/*
+		 * 厂商驱动日志为 "ktz8866 backlight enable, dimming close"：
+		 * 显式关闭 dimming（写 BL_DIMMING=0）。缺此属性时主线驱动不写
+		 * 0x14，芯片沿用 ABL 遗留的 PWM 调光配置，PWM 无输入即无光。
+		 */
+		kinetic,led-enable-ramp-delay-ms = <0>;
+	};
+};
+
+&i2c5 {
+	status = "okay";
+
+	backlight-b@11 {
+		compatible = "ktz,ktz8866b";
+		reg = <0x11>;
+	};
+
+	/*
+	 * USB-C SBU/AUX 切换：厂商运行时 DT i2c@994000/fsa4480@42
+	 * （compatible "qcom,fsa4480-i2c"），dp_display 的 qcom,dp-aux-switch
+	 * 指向它。DP Alt Mode 下把 SBU 切到 AUX，外接屏的 AUX/HPD 才会通。
+	 */
+	typec-mux@42 {
+		compatible = "fcs,fsa4480";
+		reg = <0x42>;
+
+		mode-switch;
+		orientation-switch;
+
+		port {
+			fsa4480_sbu_mux: endpoint {
+				remote-endpoint = <&pmic_glink_sbu>;
+			};
+		};
+	};
+
+	/*
+	 * NXP eUSB2 repeater：运行时 DT i2c@994000/eusb2_repeater@4f。
+	 * yudi 的 USB2 D+/D- 经过这颗芯片，未初始化时信号到不了主机，
+	 * 表现为 dwc3 已注册 UDC 但主机完全看不到设备（v33 实测）。
+	 * 参数（param-override-seq）取自 yudi 运行时 DT，与 liuqin 不同，不能混用。
+	 */
+	nxp_eusb2_repeater: eusb2-repeater@4f {
+		compatible = "nxp,eusb2-repeater";
+		reg = <0x4f>;
+		vdd18-supply = <&vreg_s10b_1p8>;
+		vdd3-supply = <&vreg_l2b_3p0>;
+		reset-gpios = <&pm8350c_gpios 7 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&eusb2_reset_default>;
+		#phy-cells = <0>;
+
+		qcom,param-override-seq = <0x40 0x06 0x01 0x07
+					   0x65 0x08 0x03 0x0a>;
+		qcom,param-override-seq-host = <0x30 0x06 0x00 0x07
+						0x64 0x08 0x03 0x0a>;
+	};
+};
+
+/* 复位脚配置取自运行时 DT pm8350c@2/pinctrl@8800/eusb2_reset_ctrl */
+&pm8350c_gpios {
+	eusb2_reset_default: eusb2-reset-state {
+		pins = "gpio7";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		power-source = <1>;
+		input-enable;
+		output-enable;
+		bias-disable;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
+	};
+};
+
+&mdss {
+	status = "okay";
+};
+
+&dispcc {
+	status = "okay";
+};
+
+&mdss_dsi0_phy {
+	status = "okay";
+};
+
+&mdss_dsi1_phy {
+	status = "okay";
+};
+
+/* DSI0 为主链路（厂商 qcom,dsi-ctrl-num = <0 1>，第 15810 行） */
+&mdss_dsi0 {
+	status = "okay";
+
+	/* 双 DSI 绑定模式：dsi0 为主链路（与面板双向链路对应） */
+	qcom,dual-dsi-mode;
+	qcom,master-dsi;
+
+	ports {
+		port@1 {
+			endpoint {
+				remote-endpoint = <&m80_in_0>;
+			};
+		};
+	};
+
+	panel: panel@0 {
+		compatible = "xiaomi,m80-42-02-0a";
+		reg = <0>;
+
+		/* 厂商 qcom,platform-reset-gpio = <&tlmm 0 0>（第 15811 行） */
+		reset-gpios = <&tlmm 0 GPIO_ACTIVE_HIGH>;
+
+		/* 第二条 DSI 链路（qcom,dsi-ctrl-num = <0 1>），供驱动直接取 phandle */
+		link2 = <&mdss_dsi1>;
+
+		/* 背光由 i2c1 上的 ktz8866 提供（厂商 DT /soc/i2c@984000/ktz8866@11） */
+		backlight = <&ktz8866>;
+
+		/* 厂商 dsi_panel_pwr_supply_M80 对应的两条电源 */
+		dvddldo-supply = <&display_panel_dvdd_ldo>;
+		dvddbuck-supply = <&display_panel_dvdd_buck>;
+		/*
+		 * vsp/vsn 由 ktz8866 的 LCD bias 产生，不在面板节点声明；
+		 * iovdd（1.8V）在厂商 DTBO 中 phandle 未解析，驱动按可选处理。
+		 */
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				m80_in_0: endpoint {
+					remote-endpoint = <&mdss_dsi0_out>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+				m80_in_1: endpoint {
+					remote-endpoint = <&mdss_dsi1_out>;
+				};
+			};
+		};
+	};
+};
+
+/* DSI1 为从链路（厂商 qcom,dsi-phy-num = <0 1>，第 15809 行） */
+&mdss_dsi1 {
+	status = "okay";
+
+	/* 从链路，与 dsi0 组成 bonded 双链路 */
+	qcom,dual-dsi-mode;
+
+	ports {
+		port@1 {
+			endpoint {
+				remote-endpoint = <&m80_in_1>;
+			};
+		};
+	};
+};
+
+/*
+ * Novatek NT36532 触摸控制器（SPI4，CS0）。
+ *
+ * 触摸芯片和面板共用 die：面板 prepare 会复位触摸 MCU 并清掉 RAM 固件，
+ * 因此驱动通过 drm_panel_follower 在 panel_prepared 后重新下发 firmware。
+ * spi4 的 pinctrl 已由 sm8450.dtsi 提供（qup_spi4_data_clk/qup_spi4_cs）。
+ */
+/* spi4 的 tx/rx 走 GPI DMA，gpi_dma0 默认 disabled，必须一并启用 */
+&gpi_dma0 {
+	status = "okay";
+};
+
+&spi4 {
+	status = "okay";
+
+	touchscreen@0 {
+		compatible = "novatek,NVT-ts-spi";
+		reg = <0>;
+		spi-max-frequency = <9600000>;
+
+		novatek,irq-gpio = <&tlmm 21 IRQ_TYPE_EDGE_RISING>;
+		novatek,swrst-n8-addr = <0x1fb43e>;
+		novatek,pen-support;
+		/*
+		 * 传感器坐标系相对面板旋转 90°（实机验证：A/D 正常、B/C 互换），
+		 * 由驱动 nvt_rotate_xy() 统一转置并按量程换算，这里不再叠加
+		 * touchscreen-inverted-x/y。
+		 */
+
+		firmware-name = "novatek/yudi/novatek_nt36532_m80_fw_csot.bin";
+		/*
+		 * 暂不引用面板：fw_devlink 会把 panel 当成 SPI 控制器的 supplier，
+		 * 导致 spi4 永远不 probe。面板在触摸之前已经 prepare 完成，
+		 * 固件在 probe 时直接下发即可。
+		 */
+	};
+};
+
+/* Adreno 730 GPU（zap 固件从 initramfs 的 qcom/a730_zap.mbn 加载） */
+&gpu {
+	status = "okay";
+};
+
+&gmu {
+	status = "okay";
+};
+
+/*
+ * USB2 gadget（无屏调试用）：USB 网络 + SSH。
+ * 以下电压/型号均取自 yudi 运行时 DT（/sys/firmware/fdt）：
+ *   hsphy@88e3000  compatible = qcom,usb-snps-eusb2-phy
+ *                  vdd-supply = pm8350_l5 (0.88V, 0xafc80~0xe9e30)
+ *                  vdda12-supply = pm8350c_l10 (1.2V, 0x124f80~0x13e5c0)
+ *                  qcom,vdd-voltage-level = <0 0xd6d80 0xd6d80> (0.88V)
+ */
+&usb_1 {
+	/* USB2-only（同 sm8450-xiaomi-cupid 的 USB2 配置） */
+	qcom,select-utmi-as-pipe-clk;
+	status = "okay";
+};
+
+&usb_1_dwc3 {
+	/*
+	 * 注意：曾尝试改为 OTG + usb-role-switch + QMP USB3 PHY（为让 typec
+	 * supplier 链完整以协商 DP altmode），但该配置会导致 yudi 启动阶段
+	 * 黑屏且 USB 不枚举（疑似 dwc3/typec/combo-phy 启动期冲突）。已回退。
+	 * DP 外接屏需另行以可观测方式（pstore 抓 panic）逐步验证，勿直接启用。
+	 */
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+	phys = <&usb_1_hsphy>;
+	phy-names = "usb2-phy";
+	status = "okay";
+};
+
+&usb_1_hsphy {
+	vdd-supply = <&vreg_l5b_0p88>;
+	vdda12-supply = <&vreg_l10c_1p2>;
+	/* USB2 信号经 NXP eUSB2 repeater，必须挂在 hsphy 之下才会被上电/初始化 */
+	phys = <&nxp_eusb2_repeater>;
+	status = "okay";
+};
+
+/*
+ * USB3/DP combo PHY（厂商 ssphy@88e8000，compatible
+ * "qcom,usb-ssphy-qmp-dp-combo"）。DP 控制器 mdss_dp0 使用它的 DP 子 PHY，
+ * 与 USB3 共用。供电映射来自厂商运行时 DT：
+ *   vdd-supply  = pm8350_l1   (0x234, 0xcaa30~0xe09c0 = 0.83~0.92V)
+ *                 -> 主线 vdda-pll-supply
+ *   core-supply = pm8350c_l10 (0x233, 1.2V)
+ *                 -> 主线 vdda-phy-supply
+ * 该对应关系与 sm8450-hdk 的 vdda-phy=l6b_1p2 / vdda-pll=l1b_0p91 一致。
+ */
+&usb_1_qmpphy {
+	status = "okay";
+
+	vdda-phy-supply = <&vreg_l10c_1p2>;
+	vdda-pll-supply = <&vreg_l1b_0p9>;
+
+	pinctrl-names = "default";
+	pinctrl-0 = <&usb3_phy_portselect_default>;
+};
+
+&usb_1_qmpphy_out {
+	remote-endpoint = <&pmic_glink_ss_in>;
+};
+
+&usb_1_dwc3_hs {
+	remote-endpoint = <&pmic_glink_hs_in>;
+};
+
+/*
+ * DisplayPort over USB-C（DP Alt Mode）。
+ * 厂商运行时 DT 的 dp_display@ae90000 /status = "ok"，qcom,dp-aux-switch
+ * 指向 fsa4480，usb-phy 指向 ssphy。外接屏数据走 QMP combo PHY 的 DP PHY，
+ * AUX/HPD 经 fsa4480 切到 SBU。主线上只需使能 DP 控制器并给出 lane 数，
+ * HPD 由 DP 控制器自身的 AUX block 处理。
+ *
+ * 注意：真正进入 DP Alt Mode 需要 pmic_glink_altmode 通知（依赖 ADSP），
+ * 且 SS 链路上还有一颗 Parade PS5169 redriver（主线无驱动），
+ * 因此仅靠本段 DTS 不足以点亮外接屏。
+ */
+&mdss_dp0 {
+	status = "okay";
+};
+
+&mdss_dp0_out {
+	data-lanes = <0 1>;
+};
+
+/*
+ * WCN6855 Wi-Fi（PCIe RC0）
+ * 依据全部来自本机证据：
+ *   - 运行时 DT qcom,pcie@1c00000：perst-gpio gpio94 / wake-gpio gpio96，
+ *     与主线 sm8450.dtsi 的 pcie0_default_state（gpio94/95/96）完全一致，
+ *     因此不需要自定义 pinctrl。
+ *   - 运行时 DT vreg-0p9-supply = pm8350_l5、vreg-1p8-supply = pm8350c_l10，
+ *     对应主线 pcie0_phy 的 vdda-phy / vdda-pll。
+ *   - 运行时 DT qcom,cnss-qca6490@b0000000 的 vendor 供电：
+ *       vdd-wlan-io      = pm8350_s10  (1.8V)
+ *       vdd-wlan-aon     = pmr735a_s2  (0.5~1.04V)
+ *       vdd-wlan-dig     = pm8350_s11  (0.382~1.17V)
+ *       vdd-wlan-rfa1    = pm8350c_s1  (1.8~2.03V)
+ *       vdd-wlan-rfa2    = pm8350_s12  (0.382~2.04V)
+ *       wlan-ant-switch  = pmr735a_l7  (2.8V)
+ *   - wlan_en gpio80 / bt_en gpio81 / sw_ctrl gpio82 / xo_clk gpio204。
+ * 主线 ath11k + pwrseq-qcom-wcn 要求把上面 5 条外部轨拆成更多名字，
+ * 映射关系与主线 sm8450-hdk 的同名 rail 语义一一对应。
+ */
+
+&pcie0 {
+	max-link-speed = <2>;
+	status = "okay";
+};
+
+&pcie0_phy {
+	vdda-phy-supply = <&vreg_l5b_0p88>;
+	vdda-pll-supply = <&vreg_l10c_1p2>;
+	status = "okay";
+};
+
+&pcieport0 {
+	wifi@0 {
+		compatible = "pci17cb,1103";
+		reg = <0x10000 0x0 0x0 0x0 0x0>;
+
+		/*
+		 * 这些 supply 不参与实际供电（ath11k 不使用 regulator），
+		 * 但 pwrseq-qcom-wcn 的 match 要求 vddaon-supply 的祖父节点是
+		 * wcn6855-pmu 本身，所以必须指向 PMU 节点内的占位 regulator。
+		 * 该写法与 sm8450-xiaomi-cupid / sm8450-hdk 完全一致。
+		 */
+		vddrfacmn-supply = <&vreg_pmu_rfa_cmn_0p8>;
+		vddaon-supply = <&vreg_pmu_aon_0p8>;
+		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
+		vddwlmx-supply = <&vreg_pmu_wlmx_0p8>;
+		vddpcie1p8-supply = <&vreg_pmu_pcie_1p8>;
+		vddpcie0p9-supply = <&vreg_pmu_pcie_0p9>;
+		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
+		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
+		vddrfa1p8-supply = <&vreg_pmu_rfa_1p7>;
+	};
+};
+
+/*
+ * USB-C 连接器 / DP Alt Mode。
+ *
+ * 厂商运行时 DT 有 /soc/qcom,pmic_glink（含 qcom,ucsi 与 qcom,altmode），
+ * 类型切换由 ADSP 上的充电 PD 完成，altmode 通知再驱动 fsa4480 与
+ * QMP combo PHY 的 orientation。这里按主线 pmic-glink 的写法接出连接器。
+ *
+ * 注意：ADSP remoteproc 目前认证失败（-22），pmic-glink 拿不到 PD 通道，
+ * 该连接器要等 ADSP 正常启动后才会真正生成 typec port。
+ */
+/ {
+	pmic-glink {
+		compatible = "qcom,sm8475-pmic-glink",
+			     "qcom,sm8450-pmic-glink",
+			     "qcom,pmic-glink";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		connector@0 {
+			compatible = "usb-c-connector";
+			reg = <0>;
+			power-role = "dual";
+			data-role = "dual";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					pmic_glink_hs_in: endpoint {
+						remote-endpoint = <&usb_1_dwc3_hs>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+
+					pmic_glink_ss_in: endpoint {
+						remote-endpoint = <&usb_1_qmpphy_out>;
+					};
+				};
+
+				port@2 {
+					reg = <2>;
+
+					pmic_glink_sbu: endpoint {
+						remote-endpoint = <&fsa4480_sbu_mux>;
+					};
+				};
+			};
+		};
+	};
+};
+
+&tlmm {
+	wlan_en_state: wlan-en-state {
+		pins = "gpio80";
+		function = "gpio";
+		drive-strength = <16>;
+		output-low;
+		bias-pull-down;
+	};
+
+	bt_en_state: bt-en-state {
+		pins = "gpio81";
+		function = "gpio";
+		drive-strength = <16>;
+		output-low;
+		bias-pull-down;
+	};
+
+	sw_ctrl_state: sw-ctrl-state {
+		pins = "gpio82";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-pull-up;
+	};
+
+	xo_clk_state: xo-clk-state {
+		pins = "gpio204";
+		function = "gpio";
+		drive-strength = <16>;
+		output-low;
+		bias-disable;
+	};
+
+	/*
+	 * QMP combo PHY 的 port-select 输入（USB3/DP 复用时的 lane 方向）。
+	 * 取自厂商运行时 DT pinctrl@f000000/usb_phy_ps/usb3phy_portselect_default：
+	 * gpio91、function "usb_phy"、drive-strength 2、bias-pull-down。
+	 * 与 liuqin 相同，但引脚号来自 yudi 自己的 DT。
+	 */
+	usb3_phy_portselect_default: usb3-phy-portselect-state {
+		pins = "gpio91";
+		function = "usb_phy";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+};
+
+/ {
 	wcn6855-pmu {
 		compatible = "qcom,wcn6855-pmu";
 
-		pinctrl-0 = <&wlan_en_state>;
+		pinctrl-0 = <&wlan_en_state>, <&bt_en_state>,
+			    <&sw_ctrl_state>, <&xo_clk_state>;
 		pinctrl-names = "default";
 
 		wlan-enable-gpios = <&tlmm 80 GPIO_ACTIVE_HIGH>;
 		bt-enable-gpios = <&tlmm 81 GPIO_ACTIVE_HIGH>;
 		swctrl-gpios = <&tlmm 82 GPIO_ACTIVE_HIGH>;
+		xo-clk-gpios = <&tlmm 204 GPIO_ACTIVE_HIGH>;
 
-		vddio-supply = <&pm8350_s10>;
-		vddaon-supply = <&pmr735a_s2>;
-		vddpmu-supply = <&pm8350_s11>;
-		vddrfa0p95-supply = <&pm8350_s11>;
-		vddrfa1p3-supply = <&pm8350_s12>;
-		vddrfa1p9-supply = <&pm8350c_s1>;
-		vddpcie1p3-supply = <&pm8350_s12>;
-		vddpcie1p9-supply = <&pm8350c_s1>;
+		/* 供电映射与 sm8450-xiaomi-cupid 相同（同为 PMIC 直接供电方案） */
+		vddio-supply = <&vreg_s10b_1p8>;	/* io 1.8V */
+		vddaon-supply = <&vreg_s2e_1p0>;	/* aon */
+		vddpmu-supply = <&vreg_s11b_0p97>;	/* dig */
+		vddrfa0p95-supply = <&vreg_s11b_0p97>;	/* dig */
+		vddrfa1p3-supply = <&vreg_s12b_1p35>;	/* rfa2 */
+		vddrfa1p9-supply = <&vreg_s1c_1p9>;	/* rfa1 */
+		vddpcie1p3-supply = <&vreg_s12b_1p35>;	/* rfa2 */
+		vddpcie1p9-supply = <&vreg_s1c_1p9>;	/* rfa1 */
 
 		regulators {
 			vreg_pmu_rfa_cmn_0p8: ldo0 {
@@ -217,621 +857,14 @@
 			};
 		};
 	};
-
 };
 
-&apps_rsc {
-	regulators-0 {
-		compatible = "qcom,pm8350-rpmh-regulators";
-		qcom,pmic-id = "b";
-
-		/*
-		vdd-s1-supply = <&vph_pwr>;
-		vdd-s2-supply = <&vph_pwr>;
-		vdd-s3-supply = <&vph_pwr>;
-		vdd-s4-supply = <&vph_pwr>;
-		vdd-s5-supply = <&vph_pwr>;
-		vdd-s6-supply = <&vph_pwr>;
-		vdd-s7-supply = <&vph_pwr>;
-		vdd-s8-supply = <&vph_pwr>;
-		vdd-s9-supply = <&vph_pwr>;
-		vdd-s10-supply = <&vph_pwr>;
-		vdd-s11-supply = <&vph_pwr>;
-		vdd-s12-supply = <&vph_pwr>;
-
-		vdd-l1-l4-supply = <&pm8350_s11>;
-		vdd-l2-l7-supply = <&vreg_bob>;
-		vdd-l3-l5-supply = <&pm8350_s11>;
-		vdd-l6-l9-l10-supply = <&pm8350_s12>;
-		*/
-
-		/*
-		 * ARC regulators:
-		 * s5 - gfx.lvl
-		 * l8 - lcx.lvl
-		 */
-
-		pm8350_s10: smps10 {
-			regulator-name = "pm8350_s10";
-			regulator-min-microvolt = <1800000>;
-			regulator-max-microvolt = <1800000>;
-		};
-
-		pm8350_s11: smps11 {
-			regulator-name = "pm8350_s11";
-			regulator-min-microvolt = <382000>;
-			regulator-max-microvolt = <1170000>;
-		};
-
-		pm8350_s12: smps12 {
-			regulator-name = "pm8350_s12";
-			regulator-min-microvolt = <1224000>;
-			regulator-max-microvolt = <2040000>;
-		};
-
-		pm8350_l1: ldo1 {
-			regulator-name = "pm8350_l1";
-			regulator-min-microvolt = <830000>;
-			regulator-max-microvolt = <920000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		pm8350_l2: ldo2 {
-			regulator-name = "pm8350_l2";
-			regulator-min-microvolt = <2700000>;
-			regulator-max-microvolt = <3300000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		pm8350_l3: ldo3 {
-			regulator-name = "pm8350_l3";
-			regulator-min-microvolt = <870000>;
-			regulator-max-microvolt = <970000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		pm8350_l5: ldo5 {
-			regulator-name = "pm8350_l5";
-			//regulator-min-microvolt = <720000>;
-			//regulator-max-microvolt = <958000>;
-			regulator-min-microvolt = <880000>;
-			regulator-max-microvolt = <880000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		pm8350_l6: ldo6 {
-			regulator-name = "pm8350_l6";
-			regulator-min-microvolt = <1200000>;
-			regulator-max-microvolt = <1216000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		pm8350_l7: ldo7 {
-			regulator-name = "pm8350_l7";
-			regulator-min-microvolt = <2400000>;
-			regulator-max-microvolt = <3544000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		pm8350_l9: ldo9 {
-			regulator-name = "pm8350_l9";
-			regulator-min-microvolt = <1200000>;
-			regulator-max-microvolt = <1304000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-	};
-
-	regulators-1 {
-		compatible = "qcom,pm8350c-rpmh-regulators";
-		qcom,pmic-id = "c";
-
-		/*
-		vdd-s1-supply = <&vph_pwr>;
-		vdd-s2-supply = <&vph_pwr>;
-		vdd-s3-supply = <&vph_pwr>;
-		vdd-s4-supply = <&vph_pwr>;
-		vdd-s5-supply = <&vph_pwr>;
-		vdd-s6-supply = <&vph_pwr>;
-		vdd-s7-supply = <&vph_pwr>;
-		vdd-s8-supply = <&vph_pwr>;
-		vdd-s9-supply = <&vph_pwr>;
-		vdd-s10-supply = <&vph_pwr>;
-
-		vdd-l1-l12-supply = <&pm8350c_s1>;
-		vdd-l2-l8-supply = <&pm8350c_s1>;
-		vdd-l3-l4-l5-l7-l13-supply = <&vreg_bob>;
-		vdd-l6-l9-l11-supply = <&vreg_bob>;
-		vdd-l10-supply = <&pm8350_s12>;
-
-		vdd-bob-supply = <&vph_pwr>;
-		*/
-
-		/*
-		 * ARC regulators:
-		 * s2 - mxc.lvl
-		 * s4 - mss.lvl
-		 * s6 - cx.lvl
-		 */
-
-		pm8350c_s1: smps1 {
-			regulator-name = "pm8350c_s1";
-			regulator-min-microvolt = <1800000>;
-			regulator-max-microvolt = <2024000>;
-			regulator-always-on;
-		};
-
-		pm8350c_s10: smps10 {
-			regulator-name = "pm8350c_s10";
-			regulator-min-microvolt = <1052000>;
-			regulator-max-microvolt = <1170000>;
-		};
-
-		vreg_bob: bob {
-			regulator-name = "vreg_bob";
-			regulator-min-microvolt = <3008000>;
-			regulator-max-microvolt = <3960000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
-		};
-
-		pm8350c_l1: ldo1 {
-			regulator_name = "pm8350c_l1";
-			regulator-min-microvolt = <1800000>;
-			regulator-max-microvolt = <1800000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		pm8350c_l2: ldo2 {
-			regulator-name = "pm8350c_l2";
-			regulator-min-microvolt = <1800000>;
-			regulator-max-microvolt = <1980000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		pm8350c_l3: ldo3 {
-			regulator-name = "pm8350c_l3";
-			regulator-min-microvolt = <2700000>;
-			regulator-max-microvolt = <3544000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-			regulator-boot-on;
-			regulator-always-on;
-		};
-
-		pm8350c_l4: ldo4 {
-			regulator-name = "pm8350c_l4";
-			regulator-min-microvolt = <1620000>;
-			regulator-max-microvolt = <3300000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		pm8350c_l5: ldo5 {
-			regulator-name = "pm8350c_l5";
-			regulator-min-microvolt = <1620000>;
-			regulator-max-microvolt = <3300000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		pm8350c_l6: ldo6 {
-			regulator-name = "pm8350c_l6";
-			regulator-min-microvolt = <1800000>;
-			regulator-max-microvolt = <3544000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		pm8350c_l7: ldo7 {
-			regulator-name = "pm8350c_l7";
-			regulator-min-microvolt = <3000000>;
-			regulator-max-microvolt = <3544000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		pm8350c_l8: ldo8 {
-			regulator-name = "pm8350c_l8";
-			regulator-min-microvolt = <1800000>;
-			regulator-max-microvolt = <2000000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-//		pm8350c_l9: ldo9 {
-//			regulator-name = "pm8350c_l9";
-//			regulator-min-microvolt = <3300000>;
-//			regulator-max-microvolt = <3300000>;
-//			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-//		};
-
-		pm8350c_l10: ldo10 {
-			regulator-name = "pm8350c_l10";
-			regulator-min-microvolt = <1200000>;
-			regulator-max-microvolt = <1304000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		pm8350c_l11: ldo11 {
-			regulator-name = "pm8350c_l11";
-			regulator-min-microvolt = <2400000>;
-			regulator-max-microvolt = <3008000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		pm8350c_l12: ldo12 {
-			regulator-name = "pm8350c_l12";
-			regulator-min-microvolt = <1800000>;
-			regulator-max-microvolt = <1980000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		pm8350c_l13: ldo13 {
-			regulator-name = "pm8350c_l13";
-			regulator-min-microvolt = <2700000>;
-			regulator-max-microvolt = <3544000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-	};
-
-	regulators-2 {
-		compatible = "qcom,pm8450-rpmh-regulators";
-		qcom,pmic-id = "h";
-
-		/*
-		vdd-s1-supply = <&vph_pwr>;
-		vdd-s2-supply = <&vph_pwr>;
-		vdd-s3-supply = <&vph_pwr>;
-		vdd-s4-supply = <&vph_pwr>;
-		vdd-s5-supply = <&vph_pwr>;
-		vdd-s6-supply = <&vph_pwr>;
-
-		vdd-l2-supply = <&vreg_bob>;
-		vdd-l3-supply = <&vreg_bob>;
-		vdd-l4-supply = <&vreg_bob>;
-		*/
-
-		/*
-		 * ARC regulators:
-		 * S2 - ebi.lvl
-		 * S4 - mmcx.lvl
-		 * S6 - mx.lvl
-		 * L1 - lmx.lvl
-		 */
-
-		pm8450_s3: smps3 {
-			regulator-name = "pm8450_s3";
-			regulator-min-microvolt = <470000>;
-			regulator-max-microvolt = <570000>;
-		};
-
-		pm8450_l2: ldo2 {
-			regulator-name = "pm8450_l2";
-			regulator-min-microvolt = <820000>;
-			regulator-max-microvolt = <958000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		pm8450_l3: ldo3 {
-			regulator-name = "pm8450_l3";
-			regulator-min-microvolt = <866000>;
-			regulator-max-microvolt = <958000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-
-		pm8450_l4: ldo4 {
-			regulator-name = "pm8450_l4";
-			regulator-min-microvolt = <1800000>;
-			regulator-max-microvolt = <1800000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-	};
-
-	regulators-3 {
-		compatible = "qcom,pmr735a-rpmh-regulators";
-		qcom,pmic-id = "e";
-
-		/*
-		vdd-s1-supply = <&vph_pwr>;
-		vdd-s2-supply = <&vph_pwr>;
-		vdd-s3-supply = <&vph_pwr>;
-
-		vdd-l1-l2-supply = <&pmr735a_s2>;
-		vdd-l3-supply = <&pmr735a_s1>;
-		vdd-l4-supply = <&pm8350c_s1>;
-		vdd-l5-l6-supply = <&pm8350c_s1>;
-		vdd-l7-bob-supply = <&vreg_bob>;
-		*/
-
-		pmr735a_s2: smps2 {
-			regulator-name = "pmr735a_s2";
-			regulator-min-microvolt = <500000>;
-			regulator-max-microvolt = <1040000>;
-			regulator-always-on;
-		};
-
-		pmr735a_s3: smps3 {
-			regulator-name = "pmr735a_s3";
-			regulator-min-microvolt = <300000>;
-			regulator-max-microvolt = <2352000>;
-		};
-
-		pmr735a_l1: ldo1 {
-			regulator-name = "pmr735a_l1";
-			regulator-min-microvolt = <800000>;
-			regulator-max-microvolt = <880000>;
-		};
-
-		pmr735a_l2: ldo2 {
-			regulator-name = "pmr735a_l2";
-			regulator-min-microvolt = <480000>;
-			regulator-max-microvolt = <1200000>;
-		};
-
-		pmr735a_l3: ldo3 {
-			regulator-name = "pmr735a_l3";
-			regulator-min-microvolt = <1200000>;
-			regulator-max-microvolt = <1200000>;
-		};
-
-		pmr735a_l4: ldo4 {
-			regulator-name = "pmr735a_l4";
-			regulator-min-microvolt = <1776000>;
-			regulator-max-microvolt = <1776000>;
-		};
-
-		pmr735a_l5: ldo5 {
-			regulator-name = "pmr735a_l5";
-			regulator-min-microvolt = <880000>;
-			regulator-max-microvolt = <920000>;
-		};
-
-		pmr735a_l6: ldo6 {
-			regulator-name = "pmr735a_l6";
-			regulator-min-microvolt = <1200000>;
-			regulator-max-microvolt = <1200000>;
-		};
-
-		pmr735a_l7: ldo7 {
-			regulator-name = "pmr735a_l7";
-			regulator-min-microvolt = <2800000>;
-			regulator-max-microvolt = <2800000>;
-
-			regulator-always-on;
-		};
-	};
-};
-
-&gpu {
-	status = "okay";
-
-	zap-shader {
-		firmware-name = "qcom/sm8475/yudi/a730_zap.mbn";
-	};
-};
-
-&gpi_dma0 {
-	status = "okay";
-};
-
-&gpi_dma1 {
-	status = "okay";
-};
-
+/*
+ * 音频探测阶段：只使能 I2C15/I2C17 两条扬声器功放总线，用于读取
+ * CS35L43 的 DEVID/CHIP_ID，为驱动适配收集证据。DSP/TDM 暂不接入。
+ * 引脚沿用 sm8450.dtsi 的 qup15(gpio56/57)、qup17(gpio64/65)。
+ */
 &gpi_dma2 {
-	status = "okay";
-};
-
-&i2c1 {
-	status = "okay";
-
-	/* ktz8866@11 ktz,ktz8866b */
-	backlight: backlight@11 {
-		compatible = "kinetic,ktz8866a";
-		reg = <0x11>;
-		vddpos-supply = <&backlight_gpio_regulator_vsp>;
-		vddneg-supply = <&backlight_gpio_regulator_vsn>;
-		enable-gpios = <&tlmm 6 GPIO_ACTIVE_HIGH>;
-		current-num-sinks = <5>;
-		kinetic,current-ramp-delay-ms = <128>;
-		kinetic,led-enable-ramp-delay-ms = <1>;
-		kinetic,enable-lcd-bias;
-
-	};
-
-};
-
-&i2c5 {
-	status = "okay";
-
-	/* fsa4480@42 qcom,fsa4480-i2c */
-
-	nxp_eusb2_repeater: eusb2_repeater@4f {
-		compatible = "nxp,eusb2-repeater";
-		reg = <0x4f>;
-		vdd18-supply = <&pm8350_s10>;
-		vdd3-supply = <&pm8350_l2>;
-		reset-gpio = <&pm8350c_gpios 7 GPIO_ACTIVE_HIGH>;
-		pinctrl-names = "default";
-		pinctrl-0 = <&eusb2_reset_ctrl_default>;
-		#phy-cells = <0>;
-		qcom,param-override-seq = <0x40 0x06 0x01 0x07 0x65 0x08 0x03 0x0a>;
-		qcom,param-override-seq-host = <0x30 0x06 0x00 0x07 0x64 0x08 0x03 0x0a>;
-	};
-
-	/* ktz8866@11 ktz,ktz8866b */
-	backlight-b@11 {
-		compatible = "kinetic,ktz8866b";
-		reg = <0x11>;
-		vddpos-supply = <&backlight_gpio_regulator_vsp>;
-		vddneg-supply = <&backlight_gpio_regulator_vsn>;
-		enable-gpios = <&tlmm 6 GPIO_ACTIVE_HIGH>;
-		current-num-sinks = <5>;
-		kinetic,current-ramp-delay-ms = <128>;
-		kinetic,led-enable-ramp-delay-ms = <1>;
-		kinetic,enable-lcd-bias;
-
-	};
-};
-
-//&i2c9 {
-//	clock-frequency = <1000000>;
-//	status = "okay";
-//
-//	/* nq@28 qcom,sn-nci */
-//};
-
-//&spi13 {
-//	clock-frequency = <50000000>;
-//	status = "okay";
-//
-//	/* ir-spi@0 ir-spi */
-//};
-
-//&i2c15 {
-//	clock-frequency = <1000000>;
-//	status = "okay";
-//
-//	/* cs35l41@40 cirrus,cs35l41 */
-//	/* cs35l41@42 cirrus,cs35l41 */
-//};
-
-&mdss {
-	status = "okay";
-};
-
-&mdss_dsi0 {
-	vdda-supply = <&pm8350c_l10>;
-	qcom,dual-dsi-mode;
-	qcom,sync-dual-dsi;
-	qcom,master-dsi;
-
-	status = "okay";
-
-	panel: panel@0 {
-		status = "okay";
-
-		compatible = "xiaomi,yudi-nt36532", "novatek,nt36532";
-		reg = <0>;
-
-		vddio-supply = <&pm8350c_l2>;
-		dvddbuck-supply = <&display_panel_dvdd_buck>;
-		dvddldo-supply = <&display_panel_dvdd_ldo>;
-		/*enp-supply = <&display_gpio_regulator_vsp>;
-		enn-supply = <&display_gpio_regulator_vsn>; FIXME*/
-
-		reset-gpios = <&tlmm 0 GPIO_ACTIVE_LOW>;
-		backlight = <&backlight>;
-
-		pinctrl-0 = <&sde_dsi_active>;
-		pinctrl-names = "default";
-
-		ports {
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			port@0 {
-				reg = <0>;
-				panel_in_0: endpoint {
-					remote-endpoint = <&mdss_dsi0_out>;
-				};
-			};
-
-			port@1 {
-				reg = <1>;
-				panel_in_1: endpoint {
-					remote-endpoint = <&mdss_dsi1_out>;
-				};
-
-			};
-		};
-	};
-};
-
-&mdss_dsi0_out {
-	remote-endpoint = <&panel_in_0>;
-	data-lanes = <0 1 2 3>;
-};
-
-&mdss_dsi0_phy {
-	vdds-supply = <&pm8350_l5>;
-	status = "okay";
-};
-
-&mdss_dsi1 {
-	vdda-supply = <&pm8350c_l10>;
-	qcom,dual-dsi-mode;
-	qcom,sync-dual-dsi;
-	assigned-clock-parents = <&mdss_dsi0_phy 0>, <&mdss_dsi0_phy 1>;
-	status = "okay";
-};
-
-&mdss_dsi1_out {
-	remote-endpoint = <&panel_in_1>;
-	data-lanes = <0 1 2 3>;
-};
-
-&mdss_dsi1_phy {
-	vdds-supply = <&pm8350_l5>;
-	status = "okay";
-};
-
-&pcie0 {
-	status = "okay";
-};
-
-&pcieport0 {
-	wifi@0 {
-		compatible = "pci17cb,1103";
-		reg = <0x10000 0x0 0x0 0x0 0x0>;
-
-		vddrfacmn-supply = <&vreg_pmu_rfa_cmn_0p8>;
-		vddaon-supply = <&vreg_pmu_aon_0p8>;
-		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
-		vddwlmx-supply = <&vreg_pmu_wlmx_0p8>;
-		vddpcie1p8-supply = <&vreg_pmu_pcie_1p8>;
-		vddpcie0p9-supply = <&vreg_pmu_pcie_0p9>;
-		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
-		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
-		vddrfa1p8-supply = <&vreg_pmu_rfa_1p7>;
-
-	};
-};
-
-&pcie0_phy {
-	vdda-phy-supply = <&pm8350_l5>;
-	vdda-pll-supply = <&pm8350c_l10>;
-	status = "okay";
-};
-
-&pm8350_gpios {
-	vol_up_n: vol-up-n-state {
-		pins = "gpio6";
-		function = "normal";
-		power-source = <1>;
-		bias-pull-up;
-	};
-};
-
-&pm8350c_gpios {
-	eusb2_reset_ctrl_default: eusb2_reset_ctrl_default {
-		pins = "gpio7";
-		function = PMIC_GPIO_FUNC_NORMAL;
-		input-enable;
-		output-enable;
-		bias-disable;
-		power-source = <1>;	/* 1.8V */
-		qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
-	};
-};
-
-&pon_resin {
-	linux,code = <KEY_VOLUMEDOWN>;
-	status = "okay";
-};
-
-&pon_pwrkey {
-	status = "okay";
-};
-
-&qupv3_id_0 {
-	status = "okay";
-};
-
-&qupv3_id_1 {
 	status = "okay";
 };
 
@@ -839,124 +872,183 @@
 	status = "okay";
 };
 
+&i2c15 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	/* 4× CS35L43：上方左右声道（原厂 DTBO i2c@880000） */
+	spk_tlh: speaker-amp@40 {
+		compatible = "cirrus,cs35l43";
+		reg = <0x40>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "TLH";
+
+		VA-supply = <&cs35l43_va>;
+		VP-supply = <&cs35l43_vp>;
+
+		reset-gpios = <&tlmm 1 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <107 IRQ_TYPE_LEVEL_LOW>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+	};
+
+	spk_tll: speaker-amp@41 {
+		compatible = "cirrus,cs35l43";
+		reg = <0x41>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "TLL";
+
+		VA-supply = <&cs35l43_va>;
+		VP-supply = <&cs35l43_vp>;
+
+		reset-gpios = <&tlmm 3 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <63 IRQ_TYPE_LEVEL_LOW>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+	};
+
+	spk_trl: speaker-amp@42 {
+		compatible = "cirrus,cs35l43";
+		reg = <0x42>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "TRL";
+
+		VA-supply = <&cs35l43_va>;
+		VP-supply = <&cs35l43_vp>;
+
+		reset-gpios = <&tlmm 103 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <109 IRQ_TYPE_LEVEL_LOW>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+	};
+
+	spk_trh: speaker-amp@43 {
+		compatible = "cirrus,cs35l43";
+		reg = <0x43>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "TRH";
+
+		VA-supply = <&cs35l43_va>;
+		VP-supply = <&cs35l43_vp>;
+
+		reset-gpios = <&tlmm 106 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <104 IRQ_TYPE_LEVEL_LOW>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+	};
+};
+
+&i2c17 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	/* 4× CS35L43：下方左右声道（原厂 DTBO i2c@888000） */
+	spk_blh: speaker-amp@40 {
+		compatible = "cirrus,cs35l43";
+		reg = <0x40>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "BLH";
+
+		VA-supply = <&cs35l43_va>;
+		VP-supply = <&cs35l43_vp>;
+
+		reset-gpios = <&tlmm 87 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <88 IRQ_TYPE_LEVEL_LOW>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+	};
+
+	spk_bll: speaker-amp@41 {
+		compatible = "cirrus,cs35l43";
+		reg = <0x41>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "BLL";
+
+		VA-supply = <&cs35l43_va>;
+		VP-supply = <&cs35l43_vp>;
+
+		reset-gpios = <&tlmm 108 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <89 IRQ_TYPE_LEVEL_LOW>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+	};
+
+	spk_brl: speaker-amp@42 {
+		compatible = "cirrus,cs35l43";
+		reg = <0x42>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "BRL";
+
+		VA-supply = <&cs35l43_va>;
+		VP-supply = <&cs35l43_vp>;
+
+		reset-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <90 IRQ_TYPE_LEVEL_LOW>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+	};
+
+	spk_brh: speaker-amp@43 {
+		compatible = "cirrus,cs35l43";
+		reg = <0x43>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "BRH";
+
+		VA-supply = <&cs35l43_va>;
+		VP-supply = <&cs35l43_vp>;
+
+		reset-gpios = <&tlmm 128 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <129 IRQ_TYPE_LEVEL_LOW>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+	};
+};
+
+/*
+ * ADSP：固件使用 yudi 原厂 split 镜像（modem 分区 image/adsp.mdt + adsp.bNN），
+ * 已安装到 /lib/firmware/qcom/sm8475/。adsp_mem 使用 yudi 厂商 DT 的地址。
+ */
 &remoteproc_adsp {
-	status = "okay";
-	firmware-name = "qcom/sm8475/yudi/adsp.mbn";
-};
-
-&remoteproc_cdsp {
-	status = "okay";
-	firmware-name = "qcom/sm8475/yudi/cdsp.mbn";
-};
-
-&remoteproc_slpi {
-	status = "okay";
-	firmware-name = "qcom/sm8475/yudi/slpi.mbn";
-};
-
-&spi4 {
-	status = "okay";
-	spi-max-frequency = <50000000>;
-
-	touchscreen@0 {
-		compatible = "novatek,NVT-ts-spi";
-		reg = <0>;
-
-		spi-max-frequency = <9600000>;
-
-		novatek,irq-gpio = <&tlmm 21 IRQ_TYPE_EDGE_RISING>;
-		//novatek,swrst-n8-addr = <0x03F0FE>;
-		novatek,swrst-n8-addr = <0x1fb43e>;
-
-		novatek,pen-support;
-		novatek,wgp-stylus;
-
-		panel = <&panel>;
-
-		firmware-name = "qcom/sm8475/yudi/novatek_nt36532_m80_fw_csot.bin";
-	};
-};
-
-&tlmm {
-	status = "okay";
-	gpio-reserved-ranges = <28 4>, <36 4>;
-
-	sde_dsi_active: sde-dsi-active-state {
-		pins = "gpio0";
-		function = "gpio";
-		drive-strength = <8>;
-		bias-disable;
-	};
-
-	wlan_en_state: wlan-en-state {
-		pins = "gpio80";
-		function = "gpio";
-		drive-strength = <16>;
-		bias-pull-up;
-		output-high;
-	};
-};
-
-&uart7 {
-	status = "okay";
-};
-
-&uart20 {
-	status = "okay";
-
-	bluetooth {
-		compatible = "qcom,wcn6855-bt";
-
-		vddrfacmn-supply = <&vreg_pmu_rfa_cmn_0p8>;
-		vddaon-supply = <&vreg_pmu_aon_0p8>;
-		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
-		vddwlmx-supply = <&vreg_pmu_wlmx_0p8>;
-		vddbtcmx-supply = <&vreg_pmu_btcmx_0p8>;
-		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
-		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
-		vddrfa1p8-supply = <&vreg_pmu_rfa_1p7>;
-
-		max-speed = <3200000>;
-	};
-};
-
-&ufs_mem_hc {
-	status = "okay";
-
-	reset-gpios = <&tlmm 210 GPIO_ACTIVE_LOW>;
-
-	vcc-supply = <&pm8350_l7>;
-	vcc-max-microamp = <1100000>;
-	vccq-supply = <&pm8350_l9>;
-	vccq-max-microamp = <1200000>;
-};
-
-&ufs_mem_phy {
-	status = "okay";
-
-	vdda-phy-supply = <&pm8350_l5>;
-	vdda-pll-supply = <&pm8350c_l10>;
-};
-
-&usb_1 {
-	/* USB 2.0 only */
-	qcom,select-utmi-as-pipe-clk;
-	status = "okay";
-};
-
-&usb_1_dwc3 {
-	dr_mode = "peripheral";
-	maximum-speed = "high-speed";
-	/* Remove USB3 phy */
-	phys = <&usb_1_hsphy>;
-	phy-names = "usb2-phy";
-};
-
-&usb_1_hsphy {
-	vdd-supply = <&pm8350_l5>;
-	vdda12-supply = <&pm8350c_l10>;
-
-	phys = <&nxp_eusb2_repeater>;
-
+	firmware-name = "qcom/sm8475/adsp.mdt";
 	status = "okay";
 };
