@@ -20,6 +20,8 @@
 
 #include <dt-bindings/clock/qcom,gcc-sm8450.h>
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/input/linux-event-codes.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 
@@ -1076,6 +1078,73 @@
  * 解决熄屏/待机后按电源键无法唤醒的问题。 */
 &pon_pwrkey {
 	status = "okay";
+};
+
+/*
+ * 磁吸保护套（霍尔）：vendor xiaomi_hall/lid_hall，GPIO10(ACTIVE_LOW)，
+ * linux,input-type=EV_SW、linux,code=SW_LID。用 gpio-keys 暴露为 lid switch，
+ * systemd-logind 合盖 suspend、开盖唤醒。table_hall(GPIO23) 暂不处理。
+ */
+/ {
+	aliases {
+		/* geni_serial 需要 hsuartN 别名分配 line，否则 probe 报 Invalid line -ENODEV */
+		hsuart0 = &uart20;
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-0 = <&lid_hall_default>;
+		pinctrl-names = "default";
+
+		lid-switch {
+			label = "lid";
+			gpios = <&tlmm 10 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			wakeup-source;
+		};
+	};
+};
+
+&tlmm {
+	lid_hall_default: lid-hall-default {
+		pins = "gpio10";
+		function = "gpio";
+		bias-pull-up;
+		input-enable;
+	};
+};
+
+/*
+ * 蓝牙：WCN6855/QCA6490，HCI 走 uart20（serial@894000，QUP2 SE6，pin 76-79）。
+ * 供电复用 yudi 已定义的 vreg_pmu_*（与 liuqin 参考实现一致）。
+ */
+&uart20 {
+	status = "okay";
+
+	bluetooth {
+		compatible = "qcom,wcn6855-bt";
+
+		/*
+		 * yudi 真实 BT MAC（Android AdapterProperties: F4:1A:9C:8B:13:12）。
+		 * hpnv21g.bin 里的默认地址 00:00:00:00:5A:AD 与控制器当前地址相同，
+		 * btqca 会置 HCI_QUIRK_USE_BDADDR_PROPERTY，要求 DTS 提供
+		 * local-bd-address，否则 hci0 停留在 unconfigured/RAW。
+		 * 字节序为小端（BD_ADDR 反转）。
+		 */
+		local-bd-address = [ 12 13 8b 9c 1a f4 ];
+
+		vddrfacmn-supply = <&vreg_pmu_rfa_cmn_0p8>;
+		vddaon-supply = <&vreg_pmu_aon_0p8>;
+		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
+		vddwlmx-supply = <&vreg_pmu_wlmx_0p8>;
+		vddbtcmx-supply = <&vreg_pmu_btcmx_0p8>;
+		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
+		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
+		vddrfa1p8-supply = <&vreg_pmu_rfa_1p7>;
+
+		max-speed = <3200000>;
+	};
 };
 
 /* i2c9 属于 QUP1(qupv3_id_1)，其默认 disabled，需一并打开；DMA 用 gpi_dma1 */
