@@ -26,6 +26,7 @@
 #include "sm8475.dtsi"
 #include "pm8350.dtsi"
 #include "pm8350c.dtsi"
+#include "pmk8350.dtsi"
 
 /*
  * ADSP 固件内存：yudi 厂商 DT 的 reserved-memory/adsp_region@9fd00000
@@ -1068,6 +1069,13 @@
 		reg = <0x28>;
 		enable-gpios = <&tlmm 58 GPIO_ACTIVE_HIGH>;
 	};
+};
+
+/* PMIC 电源键：pmk8350 PON pwrkey 默认 disabled。启用后注册 Power Button，
+ * 驱动自带 device_init_wakeup + enable_irq_wake，可作为唤醒源，
+ * 解决熄屏/待机后按电源键无法唤醒的问题。 */
+&pon_pwrkey {
+	status = "okay";
 };
 
 /* i2c9 属于 QUP1(qupv3_id_1)，其默认 disabled，需一并打开；DMA 用 gpi_dma1 */
