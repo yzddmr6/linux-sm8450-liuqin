@@ -56,8 +56,12 @@
 		/*
 		 * 面板是唯一可用的早期日志通道。四段缺一不可，详见
 		 * drivers/tty/serial/earlycon-simplefb.c 的文件头注释。
+		 *
+		 * 不再禁用 simplefb 驱动：earlycon 实测输出到 "I/O port 0x0"
+		 * 无效，屏幕在 msm/fbcon 接管前完全黑屏。让 simplefb 驱动接管
+		 * 下面的 /chosen/framebuffer，fbcon 可在开机 2-3 秒显示日志与 logo。
 		 */
-		bootargs = "earlycon=simplefb keep_bootcon console=tty0 initcall_blacklist=simplefb_driver_init ignore_loglevel loglevel=8 clk_ignore_unused pd_ignore_unused rootwait hung_task_panic=1 softlockup_panic=1 panic=0";
+		bootargs = "earlycon=simplefb keep_bootcon console=tty0 ignore_loglevel loglevel=8 clk_ignore_unused pd_ignore_unused rootwait hung_task_panic=1 softlockup_panic=1 panic=0";
 
 		framebuffer: framebuffer@b8000000 {
 			compatible = "simple-framebuffer";
