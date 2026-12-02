@@ -928,6 +928,22 @@ static int ufs_qcom_pwr_change_notify(struct ufs_hba *hba,
 				host->phy_gear = dev_req_params->gear_tx;
 		}
 
+		/*
+		 * The Samsung 128 GB part can hit repeated link replay errors
+		 * at HS-G4 on liuqin. Keep the G4 PHY tuning, which is needed
+		 * for calibration, and cap the negotiated link after PHY setup.
+		 */
+		if (host->hw_ver.major == 4 && host->hw_ver.minor == 5 &&
+		    !strcmp(dev_name(hba->dev), "1d84000.ufshc") &&
+		    hba->dev_info.wmanufacturerid == UFS_VENDOR_SAMSUNG &&
+		    hba->dev_info.model &&
+		    str_has_prefix(hba->dev_info.model, "KLUDG4UHGC-B0E1") &&
+		    ufshcd_is_hs_mode(dev_req_params) &&
+		    dev_req_params->gear_tx > UFS_HS_G3) {
+			dev_req_params->gear_tx = UFS_HS_G3;
+			dev_req_params->gear_rx = UFS_HS_G3;
+		}
+
 		/* enable the device ref clock before changing to HS mode */
 		if (!ufshcd_is_hs_mode(&hba->pwr_info) &&
 			ufshcd_is_hs_mode(dev_req_params))
