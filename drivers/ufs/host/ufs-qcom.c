@@ -1286,6 +1286,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	if (IS_ERR(host->core_reset)) {
 		err = dev_err_probe(dev, PTR_ERR(host->core_reset),
 				    "Failed to get reset control\n");
+		dev_err(dev, "yudi-dbg: step=reset err=%d\n", err);
 		goto out_variant_clear;
 	}
 
@@ -1302,19 +1303,23 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 		host->generic_phy = devm_phy_get(dev, "ufsphy");
 		if (IS_ERR(host->generic_phy)) {
 			err = dev_err_probe(dev, PTR_ERR(host->generic_phy), "Failed to get PHY\n");
+			dev_err(dev, "yudi-dbg: step=phy err=%d\n", err);
 			goto out_variant_clear;
 		}
 	}
 
 	err = ufs_qcom_icc_init(host);
-	if (err)
+	if (err) {
+		dev_err(dev, "yudi-dbg: step=icc err=%d\n", err);
 		goto out_variant_clear;
+	}
 
 	host->device_reset = devm_gpiod_get_optional(dev, "reset",
 						     GPIOD_OUT_HIGH);
 	if (IS_ERR(host->device_reset)) {
 		err = dev_err_probe(dev, PTR_ERR(host->device_reset),
 				    "Failed to acquire device reset gpio\n");
+		dev_err(dev, "yudi-dbg: step=gpio err=%d\n", err);
 		goto out_variant_clear;
 	}
 
@@ -1330,8 +1335,10 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	}
 
 	err = ufs_qcom_init_lane_clks(host);
-	if (err)
+	if (err) {
+		dev_err(dev, "yudi-dbg: step=lane_clks err=%d\n", err);
 		goto out_variant_clear;
+	}
 
 	ufs_qcom_set_caps(hba);
 	ufs_qcom_advertise_quirks(hba);

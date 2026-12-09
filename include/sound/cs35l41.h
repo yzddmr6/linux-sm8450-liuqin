@@ -746,6 +746,11 @@
 
 #define CS35L41_CHIP_ID			0x35a40
 #define CS35L41R_CHIP_ID		0x35b40
+/*
+ * CS35L43：Xiaomi Pad 6 Max 14 (yudi) 上的实测 DEVID（REVID 0xA1）。
+ * 与原厂 DT 的 compatible = "cirrus,cs35l43" 对应，寄存器族与 CS35L41 相同。
+ */
+#define CS35L43_CHIP_ID			0x35a42
 #define CS35L41_MTLREVID_MASK		0x0F
 #define CS35L41_REVID_A0		0xA0
 #define CS35L41_REVID_B0		0xB0

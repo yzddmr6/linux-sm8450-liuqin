@@ -453,6 +453,7 @@ enum nanosic_i2c_operation {
 struct nanosic {
 	struct i2c_client *client;
 	struct regulator *vdd;
+	struct regulator *dvdd;
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *wake_gpio;
 	struct hid_device *hid[NANOSIC_HID_COUNT];
@@ -1040,6 +1041,8 @@ static void nanosic_power_off(void *data)
 	cancel_delayed_work_sync(&nano->idle_work);
 	gpiod_set_value_cansleep(nano->wake_gpio, 0);
 	gpiod_set_value_cansleep(nano->reset_gpio, 1);
+	if (nano->dvdd)
+		regulator_disable(nano->dvdd);
 	regulator_disable(nano->vdd);
 }
 
@@ -1051,6 +1054,19 @@ static int nanosic_power_on(struct nanosic *nano)
 	ret = regulator_enable(nano->vdd);
 	if (ret)
 		return ret;
+
+	/*
+	 * yudi's bridge has a second rail (dvdd, pm8350c_l12) that the vendor
+	 * tree toggles together with vdd. Optional so boards without it (liuqin)
+	 * keep working.
+	 */
+	if (nano->dvdd) {
+		ret = regulator_enable(nano->dvdd);
+		if (ret) {
+			regulator_disable(nano->vdd);
+			return ret;
+		}
+	}
 
 	/*
 	 * Reset is still asserted from the descriptor request. regulator_enable()
@@ -1141,6 +1157,15 @@ static int nanosic_probe(struct i2c_client *client)
 	if (IS_ERR(nano->vdd))
 		return dev_err_probe(dev, PTR_ERR(nano->vdd),
 				     "failed to get vdd supply\n");
+
+	nano->dvdd = devm_regulator_get_optional(dev, "dvdd");
+	if (IS_ERR(nano->dvdd)) {
+		if (PTR_ERR(nano->dvdd) == -ENODEV)
+			nano->dvdd = NULL;
+		else
+			return dev_err_probe(dev, PTR_ERR(nano->dvdd),
+					     "failed to get dvdd supply\n");
+	}
 
 	ret = nanosic_irqs_get(nano);
 	if (ret)

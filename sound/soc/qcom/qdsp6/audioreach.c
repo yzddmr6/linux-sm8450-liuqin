@@ -1104,8 +1104,8 @@ static int audioreach_tdm_set_media_format(struct q6apm_graph *graph,
 	intf_cfg->cfg.slot_mask = 0x0f;
 	intf_cfg->cfg.nslots_per_frame = 4;
 	intf_cfg->cfg.slot_width = 32;
-	intf_cfg->cfg.sync_mode = 0;
-	intf_cfg->cfg.ctrl_invert_sync_pulse = 0;
+	intf_cfg->cfg.sync_mode = 1;
+	intf_cfg->cfg.ctrl_invert_sync_pulse = 1;
 	intf_cfg->cfg.ctrl_sync_data_delay = 1;
 
 	p += intf_sz;

@@ -524,6 +524,36 @@ static const struct reg_sequence cs35l41_pdn_patch[] = {
 	{ CS35L41_TEST_KEY_CTL, 0x00000033 },
 };
 
+static void cs35l41_pcm_src_work(struct work_struct *work)
+{
+	struct cs35l41_private *cs35l41 =
+		container_of(work, struct cs35l41_private, pcm_src_work.work);
+	const char *prefix = NULL;
+	/* RX1 = slot 0 (front left), RX2 = slot 1: chip default 0x00000100 */
+	unsigned int rx_slot = 0x00000100;
+	int ret;
+
+	device_property_read_string(cs35l41->dev, "sound-name-prefix", &prefix);
+
+	/* Right-hand amps take TDM slot 1 so stereo and channel tests work. */
+	if (prefix && strlen(prefix) > 1 && prefix[1] == 'R')
+		rx_slot = 0x00000101;
+
+	ret = regmap_write(cs35l41->regmap, CS35L41_SP_FRAME_RX_SLOT, rx_slot);
+	if (ret)
+		dev_warn(cs35l41->dev, "failed to set RX slot: %d\n", ret);
+
+	/*
+	 * Use regmap_write(), not regmap_update_bits(): the register is not
+	 * volatile and its cached default (0x08) makes update_bits skip the
+	 * write, while the chip actually comes up with 0x36 (DSP input).
+	 */
+	ret = regmap_write(cs35l41->regmap, CS35L41_DAC_PCM1_SRC,
+			   CS35L41_INPUT_SRC_ASPRX1);
+	if (ret)
+		dev_warn(cs35l41->dev, "failed to select ASPRX1: %d\n", ret);
+}
+
 static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 				  struct snd_kcontrol *kcontrol, int event)
 {
@@ -531,24 +561,35 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(component);
 	bool post_pmu = component->card &&
 		!strcmp(component->card->name, "Xiaomi-Pad-6-Pro");
+	/*
+	 * yudi 的 CS35L43 与 CS35L41 寄存器族类似，但不使用主线驱动的
+	 * PUP_DONE/PDN_DONE 轮询（实测会 100ms 超时并返回 -110）。
+	 * 原厂 cs35l43_dlkm 的 POST_PMU/POST_PMD 只写 GLOBAL_EN 并延时，
+	 * 不做状态轮询，因此在 yudi 上采用同样的时序。
+	 */
+	bool yudi = component->card &&
+		!strcmp(component->card->name, "Xiaomi-Pad-6-Max");
+	bool late_pmu = post_pmu || yudi;
 	unsigned int source;
 	int ret = 0;
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		if (post_pmu)
+		if (late_pmu)
 			break;
 		goto enable_sync;
 	case SND_SOC_DAPM_POST_PMU:
-		if (!post_pmu)
+		if (!late_pmu)
 			break;
-		ret = regmap_read(cs35l41->regmap, CS35L41_DAC_PCM1_SRC, &source);
-		if (ret || !READ_ONCE(cs35l41->liuqin_calibration_loaded) ||
-		    (source & CS35L41_ASP_SOURCE_MASK) != CS35L41_INPUT_DSP_TX1) {
-			regmap_update_bits(cs35l41->regmap, CS35L41_AMP_DIG_VOL_CTRL,
-					   CS35L41_AMP_PCM_VOL_MASK,
-					   CS35L41_AMP_PCM_VOL_MUTE << CS35L41_AMP_PCM_VOL_SHIFT);
-			return ret ? ret : -EACCES;
+		if (post_pmu) {
+			ret = regmap_read(cs35l41->regmap, CS35L41_DAC_PCM1_SRC, &source);
+			if (ret || !READ_ONCE(cs35l41->liuqin_calibration_loaded) ||
+			    (source & CS35L41_ASP_SOURCE_MASK) != CS35L41_INPUT_DSP_TX1) {
+				regmap_update_bits(cs35l41->regmap, CS35L41_AMP_DIG_VOL_CTRL,
+						   CS35L41_AMP_PCM_VOL_MASK,
+						   CS35L41_AMP_PCM_VOL_MUTE << CS35L41_AMP_PCM_VOL_SHIFT);
+				return ret ? ret : -EACCES;
+			}
 		}
 		regmap_multi_reg_write_bypassed(cs35l41->regmap,
 						cs35l41_pup_patch,
@@ -556,8 +597,18 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 		ret = regmap_update_bits(cs35l41->regmap, CS35L41_PWR_CTRL1,
 					 CS35L41_GLOBAL_EN_MASK,
 					 1 << CS35L41_GLOBAL_EN_SHIFT);
-		if (!ret)
+		if (!ret) {
 			usleep_range(1000, 1100);
+			/*
+			 * CS35L43 re-initialises its register defaults shortly
+			 * after GLOBAL_EN, so programming DAC_PCM1_SRC right now
+			 * is overwritten.  Schedule the ASPRX1 selection once the
+			 * power-up sequence has settled.
+			 */
+			if (yudi)
+				schedule_delayed_work(&cs35l41->pcm_src_work,
+						      msecs_to_jiffies(250));
+		}
 		break;
 enable_sync:
 		regmap_multi_reg_write_bypassed(cs35l41->regmap,
@@ -568,8 +619,17 @@ enable_sync:
 					    1, &cs35l41->dsp.cs_dsp);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
-		ret = cs35l41_global_enable(cs35l41->dev, cs35l41->regmap, cs35l41->hw_cfg.bst_type,
-					    0, &cs35l41->dsp.cs_dsp);
+		if (yudi) {
+			usleep_range(1000, 1100);
+			ret = regmap_update_bits(cs35l41->regmap, CS35L41_PWR_CTRL1,
+						 CS35L41_GLOBAL_EN_MASK, 0);
+			if (ret)
+				break;
+		} else {
+			ret = cs35l41_global_enable(cs35l41->dev, cs35l41->regmap,
+						    cs35l41->hw_cfg.bst_type, 0,
+						    &cs35l41->dsp.cs_dsp);
+		}
 
 		regmap_multi_reg_write_bypassed(cs35l41->regmap,
 						cs35l41_pdn_patch,
@@ -820,8 +880,19 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
 
 	asp_wl = params_width(params);
 	asp_width = asp_wl;
-	if (!strcmp(dai->component->card->name, "Xiaomi-Pad-6-Pro"))
+	/*
+	 * TDM (4 slots x 32 bit): the ASP receiver has to be programmed with the
+	 * physical slot width, not the sample width.  With 24-bit words the amp
+	 * samples the wrong bit positions and the output stays silent.
+	 * Applies to the Xiaomi SM8475 tablets with TDM speaker amps.
+	 */
+	if (!strcmp(dai->component->card->name, "Xiaomi-Pad-6-Max")) {
+		/* 4x32 TDM: slot width and word length are both 32 */
+		asp_wl = params_physical_width(params);
+		asp_width = asp_wl;
+	} else if (!strcmp(dai->component->card->name, "Xiaomi-Pad-6-Pro")) {
 		asp_width = params_physical_width(params);
+	}
 
 	regmap_update_bits(cs35l41->regmap, CS35L41_GLOBAL_CLK_CTRL,
 			   CS35L41_GLOBAL_FS_MASK,
@@ -981,6 +1052,8 @@ static int cs35l41_component_probe(struct snd_soc_component *component)
 	struct snd_soc_dapm_context *dapm = snd_soc_component_get_dapm(component);
 	int ret;
 
+	INIT_DELAYED_WORK(&cs35l41->pcm_src_work, cs35l41_pcm_src_work);
+
 	if (cs35l41->hw_cfg.bst_type == CS35L41_EXT_BOOST) {
 		ret = snd_soc_dapm_new_controls(dapm, cs35l41_ext_bst_widget,
 						ARRAY_SIZE(cs35l41_ext_bst_widget));
@@ -1000,6 +1073,7 @@ static void cs35l41_component_remove(struct snd_soc_component *component)
 {
 	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(component);
 
+	cancel_delayed_work_sync(&cs35l41->pcm_src_work);
 	wm_adsp2_component_remove(&cs35l41->dsp, component);
 }
 
@@ -1261,7 +1335,11 @@ static int cs35l41_dsp_init(struct cs35l41_private *cs35l41)
 	int ret;
 
 	dsp = &cs35l41->dsp;
-	dsp->part = "cs35l41";
+	/*
+	 * CS35L43 的 DSP 固件命名空间是 cs35l43-dsp1-spk-prot.wmfw；
+	 * 若仍用 cs35l41 会去请求 cs35l41-dsp1-spk-prot.wmfw，固件不匹配。
+	 */
+	dsp->part = (cs35l41->chip_id == CS35L43_CHIP_ID) ? "cs35l43" : "cs35l41";
 	dsp->fw = 9; /* 9 is WM_ADSP_FW_SPK_PROT in wm_adsp.c */
 	dsp->pre_run = cs35l41_liuqin_pre_run;
 	dsp->post_run = cs35l41_liuqin_post_run;
@@ -1369,6 +1447,7 @@ static int cs35l41_acpi_get_name(struct cs35l41_private *cs35l41)
 int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *hw_cfg)
 {
 	u32 regid, reg_revid, i, mtl_revid, int_status, chipid_match;
+	u32 early_id = 0;
 	int irq_pol = 0;
 	int ret;
 
@@ -1417,13 +1496,30 @@ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *
 
 	usleep_range(2000, 2100);
 
-	ret = regmap_read_poll_timeout(cs35l41->regmap, CS35L41_IRQ1_STATUS4,
-				       int_status, int_status & CS35L41_OTP_BOOT_DONE,
-				       1000, 100000);
-	if (ret) {
-		dev_err_probe(cs35l41->dev, ret,
-			      "Failed waiting for OTP_BOOT_DONE\n");
-		goto err;
+	if (regmap_read(cs35l41->regmap, CS35L41_DEVID, &early_id) == 0 &&
+	    early_id == CS35L43_CHIP_ID) {
+		/*
+		 * 原厂 cs35l43_dlkm.ko 反汇编确认：模块内没有任何对
+		 * IRQ1_STATUS4(0x1001C) 的访问，即 CS35L43 不使用
+		 * OTP_BOOT_DONE 这一就绪标志，跳过该等待。
+		 */
+		dev_info(cs35l41->dev, "CS35L43: skip OTP_BOOT_DONE wait\n");
+	} else {
+		ret = regmap_read_poll_timeout(cs35l41->regmap, CS35L41_IRQ1_STATUS4,
+					       int_status,
+					       int_status & CS35L41_OTP_BOOT_DONE,
+					       1000, 2000000);
+		if (ret) {
+			unsigned int s3 = 0, s4 = 0;
+
+			/* CS35L43 排查：打印原始状态寄存器，确认 OTP_BOOT_DONE 位位置 */
+			regmap_read(cs35l41->regmap, CS35L41_IRQ1_STATUS4, &s4);
+			regmap_read(cs35l41->regmap, CS35L41_IRQ1_STATUS3, &s3);
+			dev_err_probe(cs35l41->dev, ret,
+				      "Failed waiting for OTP_BOOT_DONE (S3=%#x S4=%#x)\n",
+				      s3, s4);
+			goto err;
+		}
 	}
 
 	regmap_read(cs35l41->regmap, CS35L41_IRQ1_STATUS3, &int_status);
@@ -1446,12 +1542,20 @@ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *
 	}
 
 	mtl_revid = reg_revid & CS35L41_MTLREVID_MASK;
+	cs35l41->chip_id = regid;
 
 	/* CS35L41 will have even MTLREVID
 	 * CS35L41R will have odd MTLREVID
 	 */
 	chipid_match = (mtl_revid % 2) ? CS35L41R_CHIP_ID : CS35L41_CHIP_ID;
-	if (regid != chipid_match) {
+	if (regid == CS35L43_CHIP_ID) {
+		/*
+		 * CS35L43（yudi 实测 DEVID 0x35A42 / REVID 0xA1）与 CS35L41
+		 * 共用寄存器族，但没有对应的主线 errata 表，跳过该步骤。
+		 */
+		dev_info(cs35l41->dev, "CS35L43 detected (REVID 0x%X)\n",
+			 reg_revid);
+	} else if (regid != chipid_match) {
 		dev_err(cs35l41->dev, "CS35L41 Device ID (%X). Expected ID %X\n",
 			regid, chipid_match);
 		ret = -ENODEV;
@@ -1460,7 +1564,8 @@ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *
 
 	cs35l41_test_key_unlock(cs35l41->dev, cs35l41->regmap);
 
-	ret = cs35l41_register_errata_patch(cs35l41->dev, cs35l41->regmap, reg_revid);
+	ret = cs35l41_register_errata_patch(cs35l41->dev, cs35l41->regmap,
+					    reg_revid);
 	if (ret)
 		goto err;
 
@@ -1477,6 +1582,19 @@ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *
 	/* Set interrupt masks for critical errors */
 	regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK1,
 		     CS35L41_INT1_MASK_DEFAULT);
+	/*
+	 * CS35L43: the mainline CS35L41 status-bit layout does not match this
+	 * part.  It reports bogus amp-short/over-temperature conditions and
+	 * keeps INTB asserted, which storms the shared I2C bus and eventually
+	 * deadlocks it.  Mask all interrupt sources until the L43 status
+	 * decoding is implemented.
+	 */
+	if (cs35l41->chip_id == CS35L43_CHIP_ID) {
+		regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK1, 0xFFFFFFFF);
+		regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK2, 0xFFFFFFFF);
+		regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK3, 0xFFFFFFFF);
+		regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK4, 0xFFFFFFFF);
+	}
 	if (cs35l41->hw_cfg.bst_type == CS35L41_SHD_BOOST_PASS ||
 	    cs35l41->hw_cfg.bst_type == CS35L41_SHD_BOOST_ACTV)
 		regmap_update_bits(cs35l41->regmap, CS35L41_IRQ1_MASK3, CS35L41_INT3_PLL_LOCK_MASK,
@@ -1658,3 +1776,5 @@ EXPORT_GPL_DEV_PM_OPS(cs35l41_pm_ops) = {
 MODULE_DESCRIPTION("ASoC CS35L41 driver");
 MODULE_AUTHOR("David Rhodes, Cirrus Logic Inc, <david.rhodes@cirrus.com>");
 MODULE_LICENSE("GPL");
+
+MODULE_IMPORT_NS("FW_CS_DSP");

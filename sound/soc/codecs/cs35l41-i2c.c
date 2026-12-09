@@ -64,6 +64,7 @@ static void cs35l41_i2c_remove(struct i2c_client *client)
 static const struct of_device_id cs35l41_of_match[] = {
 	{ .compatible = "cirrus,cs35l40" },
 	{ .compatible = "cirrus,cs35l41" },
+	{ .compatible = "cirrus,cs35l43" },
 	{},
 };
 MODULE_DEVICE_TABLE(of, cs35l41_of_match);

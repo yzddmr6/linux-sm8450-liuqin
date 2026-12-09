@@ -35,6 +35,8 @@ struct cs35l41_private {
 	struct gpio_desc *reset_gpio;
 	bool liuqin_calibration_loaded;
 	u32 liuqin_calr;
+	u32 chip_id;
+	struct delayed_work pcm_src_work;
 };
 
 int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *hw_cfg);

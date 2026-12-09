@@ -1165,6 +1165,17 @@ config DRM_PANEL_XIAOMI_42_02_0A
 		Say Y or M here if you want to enable support for the Xiaomi FHD
 		(2400x1080@120Hz) cmd mode panel.
 
+config DRM_PANEL_XIAOMI_M80
+	tristate "Xiaomi M80 42 02 0A (Pad 6 Max 14) panel driver"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	select VIDEOMODE_HELPERS
+	help
+		Say Y or M here if you want to enable support for the Xiaomi
+		M80 42 02 0A dual-DSI DSC video mode panel found in the
+		Xiaomi Pad 6 Max 14 (codename yudi, SM8475).
+
 config DRM_PANEL_XINPENG_XPP055C272
 	tristate "Xinpeng XPP055C272 panel driver"
 	depends on OF
