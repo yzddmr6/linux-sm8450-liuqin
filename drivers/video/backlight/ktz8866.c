@@ -61,10 +61,18 @@ struct ktz8866 *ktz_b;
 static int ktz8866_write(struct ktz8866 *ktz, unsigned int reg,
 			 unsigned int val)
 {
-	regmap_write(ktz->regmap, reg, val);
+	int ret;
 
-	if (ktz_b)
-		regmap_write(ktz_b->regmap, reg, val);
+	ret = regmap_write(ktz->regmap, reg, val);
+	if (ret)
+		dev_err(&ktz->client->dev, "write reg 0x%02x failed: %d\n", reg, ret);
+
+	if (ktz_b) {
+		ret = regmap_write(ktz_b->regmap, reg, val);
+		if (ret)
+			dev_err(&ktz_b->client->dev, "write reg 0x%02x failed: %d\n",
+				reg, ret);
+	}
 
 	return 0;
 }
@@ -72,10 +80,18 @@ static int ktz8866_write(struct ktz8866 *ktz, unsigned int reg,
 static int ktz8866_update_bits(struct ktz8866 *ktz, unsigned int reg,
 			       unsigned int mask, unsigned int val)
 {
-	regmap_update_bits(ktz->regmap, reg, mask, val);
+	int ret;
 
-	if (ktz_b)
-		regmap_update_bits(ktz_b->regmap, reg, mask, val);
+	ret = regmap_update_bits(ktz->regmap, reg, mask, val);
+	if (ret)
+		dev_err(&ktz->client->dev, "update reg 0x%02x failed: %d\n", reg, ret);
+
+	if (ktz_b) {
+		ret = regmap_update_bits(ktz_b->regmap, reg, mask, val);
+		if (ret)
+			dev_err(&ktz_b->client->dev, "update reg 0x%02x failed: %d\n",
+				reg, ret);
+	}
 
 	return 0;
 }
@@ -134,6 +150,14 @@ static void ktz8866_init(struct ktz8866 *ktz)
 
 	if (of_property_read_bool(ktz->client->dev.of_node, "kinetic,enable-lcd-bias"))
 		ktz8866_write(ktz, LCD_BIAS_CFG1, LCD_BIAS_EN);
+
+	/*
+	 * 清 BL_CFG1 bit0（PWM_EN）。KTZ8866 数据手册：0x02[0]=PWM_EN，
+	 * 复位默认 0xFA（bit0=0）。yudi 上 ABL 遗留 BL_CFG1=0x53，bit0=1，
+	 * 即启用了 PWM 调光，而本平台 PWM 引脚无输入，背光无输出。
+	 * 其余位保持不变（OVP/频率/电流沿用 bootloader 适配值）。
+	 */
+	ktz8866_update_bits(ktz, BL_CFG1, BIT(0), 0);
 }
 
 static int ktz8866_probe(struct i2c_client *client)
@@ -142,6 +166,7 @@ static int ktz8866_probe(struct i2c_client *client)
 	struct backlight_device *backlight_dev;
 	struct backlight_properties props;
 	struct ktz8866 *ktz;
+	unsigned int devid;
 	int ret = 0;
 
 	if (id->driver_data == 1 && !ktz_b)
@@ -156,11 +181,22 @@ static int ktz8866_probe(struct i2c_client *client)
 	if (IS_ERR(ktz->regmap))
 		return dev_err_probe(&client->dev, PTR_ERR(ktz->regmap), "failed to init regmap\n");
 
-	ret = devm_regulator_get_enable(&client->dev, "vddpos");
+	/* 诊断：读 DEVICE_ID 确认 i2c 通信正常（厂商芯片固定值 0x0c）。 */
+	ret = regmap_read(ktz->regmap, DEVICE_ID, &devid);
 	if (ret)
+		dev_err(&client->dev, "read device id failed: %d\n", ret);
+	else
+		dev_info(&client->dev, "device id 0x%02x\n", devid);
+
+	/*
+	 * yudi 厂商设备树未提供 vddpos/vddneg（芯片由常开轨供电），
+	 * 因此这两路按可选电源处理。
+	 */
+	ret = devm_regulator_get_enable_optional(&client->dev, "vddpos");
+	if (ret && ret != -ENODEV)
 		return dev_err_probe(&client->dev, ret, "get regulator vddpos failed\n");
-	ret = devm_regulator_get_enable(&client->dev, "vddneg");
-	if (ret)
+	ret = devm_regulator_get_enable_optional(&client->dev, "vddneg");
+	if (ret && ret != -ENODEV)
 		return dev_err_probe(&client->dev, ret, "get regulator vddneg failed\n");
 
 	if (id->driver_data == 2) {
@@ -171,6 +207,41 @@ static int ktz8866_probe(struct i2c_client *client)
 	ktz->enable_gpio = devm_gpiod_get_optional(&client->dev, "enable", GPIOD_OUT_HIGH);
 	if (IS_ERR(ktz->enable_gpio))
 		return PTR_ERR(ktz->enable_gpio);
+
+	/*
+	 * yudi 厂商 DT 使用 hwen/enn/enp/panelid 四个 GPIO（tlmm 6/53/66/75），
+	 * 其中 hwen 作芯片硬件使能；enn/enp 为使能电荷泵，这里一并拉高。
+	 */
+	if (!ktz->enable_gpio) {
+		ktz->enable_gpio = devm_gpiod_get_optional(&client->dev, "hwen",
+							   GPIOD_OUT_HIGH);
+		if (IS_ERR(ktz->enable_gpio))
+			return dev_err_probe(&client->dev, PTR_ERR(ktz->enable_gpio),
+					     "get hwen gpio failed\n");
+	}
+	for (const char *name = "enn"; name; name = NULL) {
+		struct gpio_desc *g = devm_gpiod_get_optional(&client->dev, name,
+							      GPIOD_OUT_HIGH);
+		if (IS_ERR(g))
+			return dev_err_probe(&client->dev, PTR_ERR(g),
+					     "get %s gpio failed\n", name);
+	}
+	{
+		struct gpio_desc *enp = devm_gpiod_get_optional(&client->dev, "enp",
+								GPIOD_OUT_HIGH);
+		struct gpio_desc *panelid;
+
+		if (IS_ERR(enp))
+			return dev_err_probe(&client->dev, PTR_ERR(enp),
+					     "get enp gpio failed\n");
+		panelid = devm_gpiod_get_optional(&client->dev, "panelid", GPIOD_IN);
+		if (IS_ERR(panelid))
+			return dev_err_probe(&client->dev, PTR_ERR(panelid),
+					     "get panelid gpio failed\n");
+		if (panelid)
+			dev_info(&client->dev, "panelid=%d\n",
+				 gpiod_get_value_cansleep(panelid));
+	}
 
 	memset(&props, 0, sizeof(props));
 	props.type = BACKLIGHT_RAW;
@@ -188,6 +259,24 @@ static int ktz8866_probe(struct i2c_client *client)
 
 	i2c_set_clientdata(client, backlight_dev);
 	backlight_update_status(backlight_dev);
+
+	/* 诊断：读回关键寄存器，确认写入生效并检查 FLAG 故障位。 */
+	{
+		static const unsigned int dbg_regs[] = {
+			DEVICE_ID, BL_CFG1, BL_CFG2, BL_BRT_LSB, BL_BRT_MSB,
+			BL_EN, LCD_BIAS_CFG1, LCD_BIAS_CFG2, LCD_BIAS_CFG3,
+			LCD_BOOST_CFG, OUTP_CFG, OUTN_CFG, FLAG,
+			PWM2DIG_LSBs, PWM2DIG_MSBs, BL_DIMMING,
+		};
+		unsigned int i, v;
+
+		for (i = 0; i < ARRAY_SIZE(dbg_regs); i++) {
+			if (regmap_read(ktz->regmap, dbg_regs[i], &v))
+				continue;
+			dev_info(&client->dev, "dbg reg 0x%02x = 0x%02x\n",
+				 dbg_regs[i], v);
+		}
+	}
 
 end:
 	return 0;
@@ -212,6 +301,9 @@ static const struct of_device_id ktz8866_match_table[] = {
 	{ .compatible = "kinetic,ktz8866", },
 	{ .compatible = "kinetic,ktz8866a", },
 	{ .compatible = "kinetic,ktz8866b", },
+	/* yudi 厂商 DTS 使用 ktz, 前缀（/soc/i2c@984000/ktz8866@11 等） */
+	{ .compatible = "ktz,ktz8866", },
+	{ .compatible = "ktz,ktz8866b", },
 	{},
 };
 MODULE_DEVICE_TABLE(of, ktz8866_match_table);

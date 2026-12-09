@@ -173,6 +173,13 @@
 			regulator-max-microvolt = <1304000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
+
+		/* WCD938x mic-bias 供电（liuqin abl-final-fdt phandle 0x30c） */
+		pm8350c_bob: bob {
+			regulator-name = "pm8350c_bob";
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3980000>;
+		};
 	};
 
 	/* PMR735A（pmic-id e）：WCN6855 的 aon 与天线切换供电，范围取自运行时 DT */
@@ -1052,12 +1059,376 @@
 };
 
 /*
- * ADSP：固件使用 yudi 原厂 split 镜像（modem 分区 image/adsp.mdt + adsp.bNN），
- * 已安装到 /lib/firmware/qcom/sm8475/。adsp_mem 使用 yudi 厂商 DT 的地址。
+ * ============================================================
+ * 完整音频框架：WCD938x codec + LPASS macro + 8×CS35L43 TDM speaker
+ * ============================================================
+ *
+ * 硬件结构：
+ *   - 8× CS35L43 功放（i2c15 + i2c17 各 4 颗）
+ *   - WCD938x codec（SoundWire，负责麦克风）
+ *   - Tertiary TDM 总线连接 AP → 8 颗 CS35L43
+ *
+ * DTS 依赖链：
+ *   remoteproc_adsp (ADSP AudioReach firmware)
+ *     → q6apm / q6prm (AudioReach APM/PRM services on GPR)
+ *       → lpass macro (wsamacro/rxmacro/txmacro/vamacro)
+ *         → SoundWire (swr0/swr1/swr2) → WCD938x
+ *         → TDM (mi2s2 gpio121-124) → CS35L43
+ *
+ * Machine driver 特殊处理：sc8280xp.c 对 qcom,sm8450-sndcard +
+ * TERTIARY_TDM_RX_0 强制 8 通道（yudi 8×CS35L43）、S24_LE、DSP_A 格式，
+ * 并给每个 codec 设置 CS35L41_CLKID_SCLK。
  */
+
 &remoteproc_adsp {
 	firmware-name = "qcom/sm8475/adsp.mdt";
 	status = "okay";
+};
+
+/* LPASS macro: vamacro 提供 fsgen，rxmacro 提供 WCD MCLK，txmacro 捕获 mic */
+&vamacro {
+	status = "okay";
+};
+
+&lpass_tlmm {
+	status = "okay";
+};
+
+&rxmacro {
+	status = "okay";
+};
+
+&txmacro {
+	status = "okay";
+};
+
+/* 不使用 WSA SoundWire 功放（yudi 用 CS35L43 TDM 方案） */
+&wsamacro {
+	status = "disabled";
+};
+
+&wsa2macro {
+	status = "disabled";
+};
+
+/* SoundWire: swr1 挂 WCD938x RX，swr2 挂 WCD938x TX */
+&swr1 {
+	status = "okay";
+
+	wcd_rx: wcd9380-rx@0,4 {
+		compatible = "sdw20217010d00";
+		reg = <0 4>;
+		qcom,rx-port-mapping = <1 2 3 4 5>;
+	};
+};
+
+&swr2 {
+	status = "okay";
+
+	wcd_tx: wcd9380-tx@0,3 {
+		compatible = "sdw20217010d00";
+		reg = <0 3>;
+		qcom,tx-port-mapping = <1 1 2 3>;
+	};
+};
+
+/* WCD938x codec（麦克风） */
+/ {
+	wcd938x: audio-codec {
+		compatible = "qcom,wcd9380-codec";
+
+		/*
+		 * WCD938x 复位脚：厂商 device-tree pinctrl@f000000 下
+		 * wcd938x_reset_active/sleep 的 pins 均为 gpio43，
+		 * 与 liuqin 一致，ACTIVE_LOW。
+		 */
+		reset-gpios = <&tlmm 43 GPIO_ACTIVE_LOW>;
+
+		vdd-buck-supply = <&vreg_s10b_1p8>;
+		vdd-rxtx-supply = <&vreg_s10b_1p8>;
+		vdd-io-supply = <&vreg_s10b_1p8>;
+		/* vdd-mic-bias 来自 pm8350c bob regulator */
+		vdd-mic-bias-supply = <&pm8350c_bob>;
+
+		qcom,micbias1-microvolt = <2750000>;
+		qcom,micbias2-microvolt = <2750000>;
+		qcom,micbias3-microvolt = <2750000>;
+		qcom,micbias4-microvolt = <2750000>;
+
+		qcom,rx-device = <&wcd_rx>;
+		qcom,tx-device = <&wcd_tx>;
+
+		#sound-dai-cells = <1>;
+	};
+};
+
+/* Sound card：8×CS35L43 TDM speaker + WCD938x mic */
+&sound {
+	compatible = "qcom,sm8450-sndcard";
+	model = "Xiaomi-Pad-6-Max";
+
+	audio-routing =
+		"AMIC1", "MIC BIAS1",
+		"TX SWR_INPUT0", "ADC1_OUTPUT";
+
+	/*
+	 * Tertiary TDM to 8×CS35L43：
+	 * mi2s2 总线 gpio121(SCK)/123(WS)/122(DATA0)/124(DATA1)。
+	 * 沿用厂商 resource manager 的 speaker 配置：48 kHz、4 通道、
+	 * S24_LE（32-bit 容器）、slot mask 0xf；8 颗功放共享这 4 个通道，
+	 * 各功放通过自身 ASPRX slot 选择通道。AudioReach TDM 后端与
+	 * topology（channels/min/max 4、token264 0xf、token265 4、
+	 * token266 32）都要求 exactly 4 channel / 4 slot。
+	 */
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&tert_tdm_clk_active>, <&tert_tdm_ws_active>,
+		    <&tert_tdm_din_active>, <&tert_tdm_dout_active>;
+	pinctrl-1 = <&tert_tdm_clk_sleep>, <&tert_tdm_ws_sleep>,
+		    <&tert_tdm_din_sleep>, <&tert_tdm_dout_sleep>;
+
+	speaker-playback-dai-link {
+		link-name = "Primary Spkr Playback";
+
+		cpu {
+			sound-dai = <&q6apmbedai TERTIARY_TDM_RX_0>;
+			dai-tdm-slot-num = <4>;
+			dai-tdm-slot-width = <32>;
+			dai-tdm-slot-rx-mask = <1 1 1 1>;
+		};
+
+		platform {
+			sound-dai = <&q6apm>;
+		};
+
+		codec {
+			sound-dai = <&spk_tlh 0>, <&spk_tll 0>,
+				    <&spk_trl 0>, <&spk_trh 0>,
+				    <&spk_blh 0>, <&spk_bll 0>,
+				    <&spk_brl 0>, <&spk_brh 0>;
+		};
+	};
+
+	mic-capture-dai-link {
+		link-name = "WCD Capture";
+
+		cpu {
+			sound-dai = <&q6apmbedai TX_CODEC_DMA_TX_3>;
+		};
+
+		platform {
+			sound-dai = <&q6apm>;
+		};
+
+		codec {
+			sound-dai = <&wcd938x 1>, <&swr2 0>, <&txmacro 0>;
+		};
+	};
+};
+
+/* CS35L43 reset/irq 和 TDM 的 pinctrl 配置 */
+&tlmm {
+	/*
+	 * CS35L43 reset 引脚：开漏高阻 + drive 16mA + output-high
+	 * 与 liuqin 的 cirrus_reset_* 状态一致（gpio1/3/92/87/...）
+	 */
+	cirrus_reset_tlh: cirrus-reset-tlh {
+		pins = "gpio1";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+		output-high;
+	};
+
+	cirrus_reset_tll: cirrus-reset-tll {
+		pins = "gpio3";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+		output-high;
+	};
+
+	cirrus_reset_trl: cirrus-reset-trl {
+		pins = "gpio103";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+		output-high;
+	};
+
+	cirrus_reset_trh: cirrus-reset-trh {
+		pins = "gpio106";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+		output-high;
+	};
+
+	cirrus_reset_blh: cirrus-reset-blh {
+		pins = "gpio87";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+		output-high;
+	};
+
+	cirrus_reset_bll: cirrus-reset-bll {
+		pins = "gpio108";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+		output-high;
+	};
+
+	cirrus_reset_brl: cirrus-reset-brl {
+		pins = "gpio92";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+		output-high;
+	};
+
+	cirrus_reset_brh: cirrus-reset-brh {
+		pins = "gpio128";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+		output-high;
+	};
+
+	/*
+	 * CS35L43 IRQ 引脚：input + pull-up + drive 2mA
+	 * 与 liuqin 的 cirrus_irq_* 状态一致
+	 */
+	cirrus_irq_tlh: cirrus-irq-tlh {
+		pins = "gpio107";
+		function = "gpio";
+		drive-strength = <2>;
+		input-enable;
+		bias-pull-up;
+	};
+
+	cirrus_irq_tll: cirrus-irq-tll {
+		pins = "gpio63";
+		function = "gpio";
+		drive-strength = <2>;
+		input-enable;
+		bias-pull-up;
+	};
+
+	cirrus_irq_trl: cirrus-irq-trl {
+		pins = "gpio109";
+		function = "gpio";
+		drive-strength = <2>;
+		input-enable;
+		bias-pull-up;
+	};
+
+	cirrus_irq_trh: cirrus-irq-trh {
+		pins = "gpio104";
+		function = "gpio";
+		drive-strength = <2>;
+		input-enable;
+		bias-pull-up;
+	};
+
+	cirrus_irq_blh: cirrus-irq-blh {
+		pins = "gpio88";
+		function = "gpio";
+		drive-strength = <2>;
+		input-enable;
+		bias-pull-up;
+	};
+
+	cirrus_irq_bll: cirrus-irq-bll {
+		pins = "gpio89";
+		function = "gpio";
+		drive-strength = <2>;
+		input-enable;
+		bias-pull-up;
+	};
+
+	cirrus_irq_brl: cirrus-irq-brl {
+		pins = "gpio90";
+		function = "gpio";
+		drive-strength = <2>;
+		input-enable;
+		bias-pull-up;
+	};
+
+	cirrus_irq_brh: cirrus-irq-brh {
+		pins = "gpio129";
+		function = "gpio";
+		drive-strength = <2>;
+		input-enable;
+		bias-pull-up;
+	};
+
+	/*
+	 * Tertiary TDM (mi2s2) to 8×CS35L43：
+	 * liuqin 用 gpio121/122/123/124 (SCK/DATA0/WS/DATA1)
+	 * 同一 SM8475 SoC，TDM 引脚布局相同
+	 */
+	tert_tdm_clk_active: tert-tdm-clk-active {
+		pins = "gpio121";
+		function = "mi2s2_sck";
+		drive-strength = <8>;
+		bias-disable;
+		output-high;
+	};
+
+	tert_tdm_clk_sleep: tert-tdm-clk-sleep {
+		pins = "gpio121";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		input-enable;
+	};
+
+	tert_tdm_ws_active: tert-tdm-ws-active {
+		pins = "gpio123";
+		function = "mi2s2_ws";
+		drive-strength = <8>;
+		bias-disable;
+		output-high;
+	};
+
+	tert_tdm_ws_sleep: tert-tdm-ws-sleep {
+		pins = "gpio123";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		input-enable;
+	};
+
+	tert_tdm_din_active: tert-tdm-din-active {
+		pins = "gpio122";
+		function = "mi2s2_data0";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	tert_tdm_din_sleep: tert-tdm-din-sleep {
+		pins = "gpio122";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		input-enable;
+	};
+
+	tert_tdm_dout_active: tert-tdm-dout-active {
+		pins = "gpio124";
+		function = "mi2s2_data1";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	tert_tdm_dout_sleep: tert-tdm-dout-sleep {
+		pins = "gpio124";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		input-enable;
+	};
 };
 
 /*

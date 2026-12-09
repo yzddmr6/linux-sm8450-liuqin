@@ -897,6 +897,12 @@ err_otp_unpack:
 EXPORT_SYMBOL_GPL(cs35l41_otp_unpack);
 
 /* Must be called with the TEST_KEY unlocked */
+/* CS35L43（yudi）：原厂 cs35l43_dlkm.ko 中仅此两条 errata 写入 */
+static const struct reg_sequence cs35l43_reva1_errata_patch[] = {
+	{ 0x00007404, 0x11330000 },
+	{ 0x00003850, 0x50000802 },
+};
+
 int cs35l41_register_errata_patch(struct device *dev, struct regmap *reg, unsigned int reg_revid)
 {
 	char *rev;
@@ -917,6 +923,12 @@ int cs35l41_register_errata_patch(struct device *dev, struct regmap *reg, unsign
 		ret = regmap_register_patch(reg, cs35l41_revb2_errata_patch,
 					    ARRAY_SIZE(cs35l41_revb2_errata_patch));
 		rev = "B2";
+		break;
+	case 0xA1:
+		/* CS35L43（yudi）：序列取自原厂 cs35l43_dlkm.ko 的 .data 表 */
+		ret = regmap_register_patch(reg, cs35l43_reva1_errata_patch,
+					    ARRAY_SIZE(cs35l43_reva1_errata_patch));
+		rev = "CS35L43 A1";
 		break;
 	default:
 		ret = -EINVAL;
@@ -990,6 +1002,12 @@ static int cs35l41_boost_config(struct device *dev, struct regmap *regmap, int b
 {
 	unsigned char bst_lbst_val, bst_cbst_range, bst_ipk_scaled;
 	int ret;
+
+	/* 临时：DT 未提供时使用 Cirrus 参考设计值，待硬件确认后改回 DTS 配置 */
+	if (boost_ind < 0)
+		boost_ind = 1000;
+	if (boost_cap < 0)
+		boost_cap = 15;
 
 	switch (boost_ind) {
 	case 1000:	/* 1.0 uH */

@@ -2160,6 +2160,16 @@ static const struct of_device_id qmp_ufs_of_match_table[] = {
 		.compatible = "qcom,sm8475-qmp-ufs-phy",
 		.data = &sm8475_ufsphy_cfg,
 	}, {
+		/*
+		 * yudi (SM8475): the stock DT overlay names the UFS PHY
+		 * "qcom,ufs-phy-qmp-v4-cape" (one vendor module is shared by the
+		 * whole cape/SM8450-SM8475 platform family). The DT places it at
+		 * 0x1d80000 with a 0x2000 window, which fits the SM8475 (v6)
+		 * register layout; map it to that SoC's configuration.
+		 */
+		.compatible = "qcom,ufs-phy-qmp-v4-cape",
+		.data = &sm8475_ufsphy_cfg,
+	}, {
 		.compatible = "qcom,sm8550-qmp-ufs-phy",
 		.data = &sm8550_ufsphy_cfg,
 	}, {

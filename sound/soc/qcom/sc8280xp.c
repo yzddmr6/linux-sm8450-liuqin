@@ -54,8 +54,12 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
 	if (ret && ret != -ENOTSUPP)
 		return ret;
 
-	/* The liuqin speaker bus uses the vendor DSP_A frame format. */
-	if (!strcmp(rtd->card->name, "Xiaomi-Pad-6-Pro") &&
+	/*
+	 * liuqin (4×CS35L41) and yudi (8×CS35L43) both use the vendor's
+	 * DSP_A frame format on the Tertiary TDM bus.
+	 */
+	if ((!strcmp(rtd->card->name, "Xiaomi-Pad-6-Pro") ||
+	     !strcmp(rtd->card->name, "Xiaomi-Pad-6-Max")) &&
 	    cpu_dai->id == TERTIARY_TDM_RX_0)
 		codec_fmt = SND_SOC_DAIFMT_DSP_A;
 
@@ -79,7 +83,8 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
 	if (bclk_freq <= 0)
 		return -EINVAL;
 
-	if (!strcmp(rtd->card->name, "Xiaomi-Pad-6-Pro") &&
+	if ((!strcmp(rtd->card->name, "Xiaomi-Pad-6-Pro") ||
+	     !strcmp(rtd->card->name, "Xiaomi-Pad-6-Max")) &&
 	    cpu_dai->id == TERTIARY_TDM_RX_0) {
 		for_each_rtd_codec_dais(rtd, i, codec_dai) {
 			ret = snd_soc_component_set_sysclk(codec_dai->component,
@@ -171,9 +176,11 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 				    "qcom,sm8450-sndcard") &&
 	    cpu_dai->id == TERTIARY_TDM_RX_0) {
 		/*
-		 * liuqin's four CS35L41 speakers use the vendor's 48 kHz,
-		 * 4-channel S24_LE tertiary-TDM group.  Keep the generic
-		 * SC8280XP restrictions for every other TDM backend.
+		 * liuqin (4×CS35L41) and yudi (8×CS35L43) both use the
+		 * vendor's 48 kHz, 4-channel S24_LE tertiary-TDM group.
+		 * yudi's eight amps share those four channels, matching the
+		 * vendor resource manager (4ch, slot mask 0xf) and the
+		 * AudioReach TDM topology.
 		 */
 		channels->min = 4;
 		channels->max = 4;

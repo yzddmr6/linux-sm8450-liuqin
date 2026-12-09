@@ -9493,35 +9493,49 @@ static int ufshcd_hba_init(struct ufs_hba *hba)
 	 * of the initialization here.
 	 */
 	err = ufshcd_init_hba_vreg(hba);
-	if (err)
+	if (err) {
+		dev_err(hba->dev, "yudi-dbg: hba_init step=init_hba_vreg err=%d\n", err);
 		goto out;
+	}
 
 	err = ufshcd_setup_hba_vreg(hba, true);
-	if (err)
+	if (err) {
+		dev_err(hba->dev, "yudi-dbg: hba_init step=setup_hba_vreg err=%d\n", err);
 		goto out;
+	}
 
 	err = ufshcd_init_clocks(hba);
-	if (err)
+	if (err) {
+		dev_err(hba->dev, "yudi-dbg: hba_init step=init_clocks err=%d\n", err);
 		goto out_disable_hba_vreg;
+	}
 
 	if (hba->dev_ref_clk_freq == REF_CLK_FREQ_INVAL)
 		hba->dev_ref_clk_freq = ufshcd_parse_ref_clk_property(hba);
 
 	err = ufshcd_setup_clocks(hba, true);
-	if (err)
+	if (err) {
+		dev_err(hba->dev, "yudi-dbg: hba_init step=setup_clocks err=%d\n", err);
 		goto out_disable_hba_vreg;
+	}
 
 	err = ufshcd_init_vreg(hba);
-	if (err)
+	if (err) {
+		dev_err(hba->dev, "yudi-dbg: hba_init step=init_vreg err=%d\n", err);
 		goto out_disable_clks;
+	}
 
 	err = ufshcd_setup_vreg(hba, true);
-	if (err)
+	if (err) {
+		dev_err(hba->dev, "yudi-dbg: hba_init step=setup_vreg err=%d\n", err);
 		goto out_disable_clks;
+	}
 
 	err = ufshcd_variant_hba_init(hba);
-	if (err)
+	if (err) {
+		dev_err(hba->dev, "yudi-dbg: hba_init step=variant err=%d\n", err);
 		goto out_disable_vreg;
+	}
 
 	ufs_debugfs_hba_init(hba);
 	ufs_fault_inject_hba_init(hba);

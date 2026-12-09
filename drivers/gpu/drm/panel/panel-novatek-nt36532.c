@@ -41,6 +41,7 @@ struct panel_desc {
 
 	const struct mipi_dsi_device_info dsi_info;
 	int (*init_sequence)(struct nt36532 *ctx);
+	int (*off_sequence)(struct nt36532 *ctx);
 	void (*reset_sequence)(struct nt36532 *ctx);
 	struct drm_dsc_config dsc;
 };
@@ -311,9 +312,12 @@ static int yudi_init_sequence(struct nt36532 *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x15, 0xd0);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x16, 0x16);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x29, 0x0a);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_PARTIAL_ROWS, 0xff);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_PARTIAL_COLUMNS,
-				     0xfe);
+	/*
+	 * Vendor page 0x23 registers 0x30/0x31, not the DCS partial-row/column
+	 * opcodes 0x12/0x13 they coincidentally resemble (dtbo-40 on-command).
+	 */
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x30, 0xff);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x31, 0xfe);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x32, 0xfd);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x33, 0xfb);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x34, 0xf8);
@@ -341,7 +345,8 @@ static int yudi_init_sequence(struct nt36532 *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x4e, 0xb1);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x4f, 0x95);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x50, 0x79);
-	mipi_dsi_dcs_set_display_brightness_multi(&dsi_ctx, 0x005c);
+	/* Vendor sends 0x51 with a single byte (5c), not the 2-byte DCS form. */
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x51, 0x5c);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x52, 0x58);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY,
 				     0x58);
@@ -378,7 +383,8 @@ static int yudi_init_sequence(struct nt36532 *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x0e, 0x35, 0x40);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
-	mipi_dsi_dcs_set_display_brightness_multi(&dsi_ctx, 0xff0f);
+	/* Vendor payload is 51 0f ff (0x0fff), byte order reversed vs the helper. */
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x51, 0x0f, 0xff);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY,
 				     0x24);
 	mipi_dsi_dcs_set_tear_on_multi(&dsi_ctx, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
@@ -412,6 +418,22 @@ static int yudi_init_sequence(struct nt36532 *ctx)
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 100);
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
+
+	return dsi_ctx.accum_err;
+}
+
+/*
+ * Vendor off-command prefix (dtbo-40 qcom,mdss-dsi-off-command): the panel
+ * must switch to page 0x27, write d1=0x20, then return to page 0x10 before
+ * display off / sleep in. The plain nt36532_off() only sends 0x28 and 0x10.
+ */
+static int yudi_off_sequence(struct nt36532 *ctx)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = nt36532_cmd_dsi(ctx) };
+
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x27);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xd1, 0x20);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
 
 	return dsi_ctx.accum_err;
 }
@@ -493,6 +515,7 @@ static const struct panel_desc yudi_desc = {
 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST | MIPI_DSI_CLOCK_NON_CONTINUOUS | MIPI_DSI_MODE_LPM,
 	.drm_mode = yudi_mode_120,
 	.init_sequence = yudi_init_sequence,
+	.off_sequence = yudi_off_sequence,
 	.reset_sequence = yudi_reset
 };
 
@@ -501,6 +524,14 @@ static int nt36532_off(struct nt36532 *ctx)
 	struct mipi_dsi_device *dsi = nt36532_cmd_dsi(ctx);
 	struct device *dev = &dsi->dev;
 	int ret;
+
+	if (ctx->desc->off_sequence) {
+		ret = ctx->desc->off_sequence(ctx);
+		if (ret < 0) {
+			dev_err(dev, "Failed to run off sequence: %d\n", ret);
+			return ret;
+		}
+	}
 
 	ret = mipi_dsi_dcs_set_display_off(dsi);
 	if (ret < 0) {

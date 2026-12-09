@@ -669,6 +669,20 @@ config TOUCHSCREEN_NOVATEK_NVT_TS
 	  To compile this driver as a module, choose M here: the
 	  module will be called novatek-nvt-ts.
 
+config TOUCHSCREEN_NOVATEK_NT36532_SPI
+	tristate "Novatek NT36532 SPI touchscreen support"
+	depends on SPI
+	depends on DRM || DRM = n
+	help
+	  Say Y here if you have a Novatek NT36532 touchscreen connected over
+	  SPI.  The driver downloads its RAM firmware after the associated
+	  MIPI panel is prepared, so a "panel" phandle should be present in
+	  the device tree.
+	  If unsure, say N.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called novatek-nt36532-spi.
+
 config TOUCHSCREEN_IMAGIS
 	tristate "Imagis touchscreen support"
 	depends on I2C
