@@ -174,15 +174,18 @@ int iris_vpu_prepare_pc(struct iris_core *core)
 	u32 ctrl_status, val = 0;
 	int ret;
 
-	ctrl_status = readl(core->reg_base + CTRL_STATUS);
+	ret = readl_poll_timeout(core->reg_base + CTRL_STATUS, ctrl_status,
+				 (ctrl_status & CTRL_STATUS_PC_READY) ||
+				 ((ctrl_status & BIT(30)) &&
+				  (readl(core->reg_base + WRAPPER_TZ_CPU_STATUS) & BIT(0))),
+				 250, 10000);
 	pc_ready = ctrl_status & CTRL_STATUS_PC_READY;
 	idle_status = ctrl_status & BIT(30);
 	if (pc_ready)
 		return 0;
 
-	wfi_status = readl(core->reg_base + WRAPPER_TZ_CPU_STATUS);
-	wfi_status &= BIT(0);
-	if (!wfi_status || !idle_status)
+	wfi_status = readl(core->reg_base + WRAPPER_TZ_CPU_STATUS) & BIT(0);
+	if (ret || !wfi_status || !idle_status)
 		goto skip_power_off;
 
 	ret = core->hfi_ops->sys_pc_prep(core);
@@ -313,6 +316,11 @@ static int iris_vpu_power_on_hw(struct iris_core *core)
 	ret = iris_prepare_enable_clock(core, IRIS_HW_CLK);
 	if (ret)
 		goto err_disable_power;
+
+	writel(CORE_BRIDGE_SW_RESET | CORE_BRIDGE_HW_RESET_DISABLE,
+	       core->reg_base + CPU_CS_AHB_BRIDGE_SYNC_RESET);
+	writel(CORE_BRIDGE_HW_RESET_DISABLE, core->reg_base + CPU_CS_AHB_BRIDGE_SYNC_RESET);
+	writel(0x0, core->reg_base + CPU_CS_AHB_BRIDGE_SYNC_RESET);
 
 	ret = dev_pm_genpd_set_hwmode(core->pmdomain_tbl->pd_devs[IRIS_HW_POWER_DOMAIN], true);
 	if (ret)

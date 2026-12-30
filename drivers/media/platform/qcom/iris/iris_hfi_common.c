@@ -137,7 +137,10 @@ int iris_hfi_pm_suspend(struct iris_core *core)
 	return 0;
 
 error:
-	dev_err(core->dev, "failed to suspend\n");
+	if (ret == -EAGAIN)
+		dev_dbg(core->dev, "vpu busy, deferring suspend\n");
+	else
+		dev_err(core->dev, "failed to suspend: %d\n", ret);
 
 	return ret;
 }
