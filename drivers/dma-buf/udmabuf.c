@@ -276,7 +276,7 @@ static int end_cpu_udmabuf(struct dma_buf *buf,
 	return 0;
 }
 
-static const struct dma_buf_ops udmabuf_ops = {
+const struct dma_buf_ops udmabuf_ops = {
 	.map_dma_buf	   = map_udmabuf,
 	.unmap_dma_buf	   = unmap_udmabuf,
 	.release	   = release_udmabuf,
