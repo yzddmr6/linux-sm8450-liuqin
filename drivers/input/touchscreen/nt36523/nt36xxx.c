@@ -1310,7 +1310,7 @@ static bool nvt_panel_resume_allowed(struct nvt_ts_data *ts_core)
 	return allowed;
 }
 
-static bool nvt_panel_is_on(struct nvt_ts_data *ts_core)
+bool nvt_panel_is_on(struct nvt_ts_data *ts_core)
 {
 	unsigned long flags;
 	bool panel_on;
@@ -2027,7 +2027,8 @@ static int32_t nvt_ts_resume(struct device *dev)
 	else
 		ret = nvt_update_firmware(ts->fw_name);
 	if (ret) {
-		NVT_ERR("download firmware failed: %d\n", ret);
+		if (!(ts->is_panel_follower && ret == -EHOSTDOWN))
+			NVT_ERR("download firmware failed: %d\n", ret);
 		goto resume_fail;
 	}
 
@@ -2088,7 +2089,11 @@ resume_fail:
 	mutex_unlock(&ts->lock);
 	if (hold_wake)
 		pm_relax(dev);
-	NVT_ERR("resume failed closed: %d (IRQ off, ESD off)\n", ret);
+	if (ts->is_panel_follower && ret == -EHOSTDOWN)
+		NVT_LOG("follower resume #%u cancelled: panel disabling (IRQ off, ESD off)\n",
+			ts->resume_count);
+	else
+		NVT_ERR("resume failed closed: %d (IRQ off, ESD off)\n", ret);
 	return ret;
 }
 
