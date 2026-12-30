@@ -27,6 +27,7 @@
 #define SWRM_LINK_MANAGER_EE					0x018
 #define SWRM_EE_CPU						1
 #define SWRM_FRM_GEN_ENABLED					BIT(0)
+#define SWRM_COMP_STATUS_HW_RETENTION				BIT(28)
 #define SWRM_VERSION_1_3_0					0x01030000
 #define SWRM_VERSION_1_5_1					0x01050001
 #define SWRM_VERSION_1_7_0					0x01070000
@@ -189,6 +190,7 @@ struct qcom_swrm_ctrl {
 	struct completion enumeration;
 	/* Port alloc/free lock */
 	struct mutex port_lock;
+	struct mutex intr_lock;
 	struct clk *hclk;
 	int irq;
 	unsigned int version;
@@ -594,6 +596,7 @@ static int qcom_swrm_enumerate(struct sdw_bus *bus)
 	int i;
 	char *buf1 = (char *)&val1, *buf2 = (char *)&val2;
 
+	ctrl->clock_stop_not_supported = false;
 	for (i = 1; i <= SDW_MAX_DEVICES; i++) {
 		/* do not continue if the status is Not Present  */
 		if (!ctrl->status[i])
@@ -614,7 +617,6 @@ static int qcom_swrm_enumerate(struct sdw_bus *bus)
 
 		sdw_extract_slave_id(bus, addr, &id);
 		found = false;
-		ctrl->clock_stop_not_supported = false;
 		/* Now compare with entries */
 		list_for_each_entry_safe(slave, _s, &bus->slaves, node) {
 			if (sdw_compare_devid(slave, id) == 0) {
@@ -673,7 +675,7 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 
 	ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
 		       &intr_sts);
-	intr_sts_masked = intr_sts & ctrl->intr_mask;
+	intr_sts_masked = intr_sts & READ_ONCE(ctrl->intr_mask);
 
 	do {
 		for (i = 0; i < SWRM_INTERRUPT_MAX; i++) {
@@ -709,10 +711,12 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 				dev_err_ratelimited(ctrl->dev,
 						"%s: SWR bus clsh detected\n",
 						__func__);
+				mutex_lock(&ctrl->intr_lock);
 				ctrl->intr_mask &= ~SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET;
 				ctrl->reg_write(ctrl,
 						ctrl->reg_layout[SWRM_REG_INTERRUPT_CPU_EN],
 						ctrl->intr_mask);
+				mutex_unlock(&ctrl->intr_lock);
 				break;
 			case SWRM_INTERRUPT_STATUS_RD_FIFO_OVERFLOW:
 				ctrl->reg_read(ctrl,
@@ -752,23 +756,33 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 				dev_err_ratelimited(ctrl->dev,
 						"%s: SWR Port collision detected\n",
 						__func__);
+				mutex_lock(&ctrl->intr_lock);
 				ctrl->intr_mask &= ~SWRM_INTERRUPT_STATUS_DOUT_PORT_COLLISION;
 				ctrl->reg_write(ctrl,
 						ctrl->reg_layout[SWRM_REG_INTERRUPT_CPU_EN],
 						ctrl->intr_mask);
+				mutex_unlock(&ctrl->intr_lock);
 				break;
 			case SWRM_INTERRUPT_STATUS_READ_EN_RD_VALID_MISMATCH:
 				dev_err_ratelimited(ctrl->dev,
 					"%s: SWR read enable valid mismatch\n",
 					__func__);
+				mutex_lock(&ctrl->intr_lock);
 				ctrl->intr_mask &=
 					~SWRM_INTERRUPT_STATUS_READ_EN_RD_VALID_MISMATCH;
 				ctrl->reg_write(ctrl,
 						ctrl->reg_layout[SWRM_REG_INTERRUPT_CPU_EN],
 						ctrl->intr_mask);
+				mutex_unlock(&ctrl->intr_lock);
 				break;
 			case SWRM_INTERRUPT_STATUS_SPECIAL_CMD_ID_FINISHED:
 				complete(&ctrl->broadcast);
+				break;
+			case SWRM_INTERRUPT_STATUS_AUTO_ENUM_FAILED:
+			case SWRM_INTERRUPT_STATUS_AUTO_ENUM_TABLE_IS_FULL:
+				dev_dbg_ratelimited(ctrl->dev,
+					"%s: SWR auto-enum status 0x%x\n",
+					__func__, value);
 				break;
 			case SWRM_INTERRUPT_STATUS_BUS_RESET_FINISHED_V2:
 				break;
@@ -799,7 +813,7 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 				intr_sts);
 		ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
 			       &intr_sts);
-		intr_sts_masked = intr_sts & ctrl->intr_mask;
+		intr_sts_masked = intr_sts & READ_ONCE(ctrl->intr_mask);
 	} while (intr_sts_masked);
 
 	clk_disable_unprepare(ctrl->hclk);
@@ -841,6 +855,8 @@ static int qcom_swrm_init(struct qcom_swrm_ctrl *ctrl)
 	/* Enable Auto enumeration */
 	ctrl->reg_write(ctrl, SWRM_ENUMERATOR_CFG_ADDR, 1);
 
+	ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CLEAR],
+			SWRM_INTERRUPT_STATUS_RMSK);
 	ctrl->intr_mask = SWRM_INTERRUPT_STATUS_RMSK;
 	/* Mask soundwire interrupts */
 	if (ctrl->version < SWRM_VERSION_2_0_0)
@@ -1204,7 +1220,7 @@ static int qcom_swrm_stream_alloc_ports(struct qcom_swrm_ctrl *ctrl,
 				else
 					pn = find_first_zero_bit(port_mask, maxport);
 
-				if (pn > maxport) {
+				if (pn >= maxport) {
 					dev_err(ctrl->dev, "All ports busy\n");
 					ret = -EBUSY;
 					goto out;
@@ -1548,6 +1564,7 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 	ctrl->dev = dev;
 	dev_set_drvdata(&pdev->dev, ctrl);
 	mutex_init(&ctrl->port_lock);
+	mutex_init(&ctrl->intr_lock);
 	init_completion(&ctrl->broadcast);
 	init_completion(&ctrl->enumeration);
 
@@ -1656,6 +1673,32 @@ static void qcom_swrm_remove(struct platform_device *pdev)
 	clk_disable_unprepare(ctrl->hclk);
 }
 
+static bool qcom_swrm_context_lost(struct qcom_swrm_ctrl *ctrl)
+{
+	u32 comp_sts = 0, cfg = 0, bus_ctrl = 0;
+
+	if (ctrl->clock_stop_not_supported)
+		return true;
+
+	if (ctrl->version != SWRM_VERSION_1_7_0)
+		return false;
+
+	/*
+	 * Non-AON SoundWire v1.7.0 masters (e.g. RX SWR inside LPASS_AUDIO_HM)
+	 * lose clock-stop retention across LPASS macro power collapse: both
+	 * SWRM_COMP_STATUS[28] and SWRM_MCP_BUS_CTRL clear to 0 while AON
+	 * masters (e.g. VA/TX SWR) retain them.  Detecting context loss here
+	 * avoids attempting a Mode-0 clock-stop exit against a collapsed link.
+	 */
+	ctrl->reg_read(ctrl, SWRM_COMP_STATUS, &comp_sts);
+	ctrl->reg_read(ctrl, SWRM_COMP_CFG_ADDR, &cfg);
+	ctrl->reg_read(ctrl, SWRM_MCP_BUS_CTRL, &bus_ctrl);
+
+	return !(cfg & SWRM_COMP_CFG_ENABLE_MSK) ||
+	       !(comp_sts & SWRM_COMP_STATUS_HW_RETENTION) ||
+	       !(bus_ctrl & (SWRM_MCP_BUS_CLK_START << SWRM_EE_CPU));
+}
+
 static int __maybe_unused swrm_runtime_resume(struct device *dev)
 {
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
@@ -1668,10 +1711,12 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 
 	clk_prepare_enable(ctrl->hclk);
 
-	if (ctrl->clock_stop_not_supported) {
+	if (qcom_swrm_context_lost(ctrl)) {
+		sdw_clear_slave_status(&ctrl->bus, SDW_UNATTACH_REQUEST_MASTER_RESET);
 		reinit_completion(&ctrl->enumeration);
 		ctrl->reg_write(ctrl, SWRM_COMP_SW_RESET, 0x01);
 		usleep_range(100, 105);
+		enable_irq(ctrl->irq);
 
 		qcom_swrm_init(ctrl);
 
@@ -1685,6 +1730,7 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 		qcom_swrm_get_device_status(ctrl);
 		sdw_handle_slave_status(&ctrl->bus, ctrl->status);
 	} else {
+		enable_irq(ctrl->irq);
 		reset_control_reset(ctrl->audio_cgcr);
 
 		if (ctrl->version == SWRM_VERSION_1_7_0) {
@@ -1698,17 +1744,6 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 		} else {
 			ctrl->reg_write(ctrl, SWRM_MCP_BUS_CTRL, SWRM_MCP_BUS_CLK_START);
 		}
-		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CLEAR],
-			SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET);
-
-		ctrl->intr_mask |= SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET;
-		if (ctrl->version < SWRM_VERSION_2_0_0)
-			ctrl->reg_write(ctrl,
-					ctrl->reg_layout[SWRM_REG_INTERRUPT_MASK_ADDR],
-					ctrl->intr_mask);
-		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CPU_EN],
-				ctrl->intr_mask);
-
 		usleep_range(100, 105);
 		if (!swrm_wait_for_frame_gen_enabled(ctrl))
 			dev_err(ctrl->dev, "link failed to connect\n");
@@ -1716,6 +1751,21 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 		ret = sdw_bus_exit_clk_stop(&ctrl->bus);
 		if (ret < 0)
 			dev_err(ctrl->dev, "bus failed to exit clock stop %d\n", ret);
+
+		mutex_lock(&ctrl->intr_lock);
+		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CLEAR],
+			SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET |
+			SWRM_INTERRUPT_STATUS_AUTO_ENUM_FAILED);
+
+		ctrl->intr_mask |= SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET |
+				   SWRM_INTERRUPT_STATUS_AUTO_ENUM_FAILED;
+		if (ctrl->version < SWRM_VERSION_2_0_0)
+			ctrl->reg_write(ctrl,
+					ctrl->reg_layout[SWRM_REG_INTERRUPT_MASK_ADDR],
+					ctrl->intr_mask);
+		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CPU_EN],
+				ctrl->intr_mask);
+		mutex_unlock(&ctrl->intr_lock);
 	}
 
 	return 0;
@@ -1728,28 +1778,33 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
 
 	swrm_wait_for_wr_fifo_done(ctrl);
 	if (!ctrl->clock_stop_not_supported) {
-		/* Mask bus clash interrupt */
-		ctrl->intr_mask &= ~SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET;
+		/* Mask bus clash and auto-enum interrupts during clock stop */
+		mutex_lock(&ctrl->intr_lock);
+		ctrl->intr_mask &= ~(SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET |
+				     SWRM_INTERRUPT_STATUS_AUTO_ENUM_FAILED);
 		if (ctrl->version < SWRM_VERSION_2_0_0)
 			ctrl->reg_write(ctrl,
 					ctrl->reg_layout[SWRM_REG_INTERRUPT_MASK_ADDR],
 					ctrl->intr_mask);
 		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CPU_EN],
 				ctrl->intr_mask);
+		mutex_unlock(&ctrl->intr_lock);
+
 		/* Prepare slaves for clock stop */
 		ret = sdw_bus_prep_clk_stop(&ctrl->bus);
 		if (ret < 0 && ret != -ENODATA) {
 			dev_err(dev, "prepare clock stop failed %d", ret);
-			return ret;
+			goto err_re_enable_intr;
 		}
 
 		ret = sdw_bus_clk_stop(&ctrl->bus);
 		if (ret < 0 && ret != -ENODATA) {
 			dev_err(dev, "bus clock stop failed %d", ret);
-			return ret;
+			goto err_re_enable_intr;
 		}
 	}
 
+	disable_irq(ctrl->irq);
 	clk_disable_unprepare(ctrl->hclk);
 
 	usleep_range(300, 305);
@@ -1760,6 +1815,19 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
 	}
 
 	return 0;
+
+err_re_enable_intr:
+	mutex_lock(&ctrl->intr_lock);
+	ctrl->intr_mask |= SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET |
+			   SWRM_INTERRUPT_STATUS_AUTO_ENUM_FAILED;
+	if (ctrl->version < SWRM_VERSION_2_0_0)
+		ctrl->reg_write(ctrl,
+				ctrl->reg_layout[SWRM_REG_INTERRUPT_MASK_ADDR],
+				ctrl->intr_mask);
+	ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CPU_EN],
+			ctrl->intr_mask);
+	mutex_unlock(&ctrl->intr_lock);
+	return ret;
 }
 
 static const struct dev_pm_ops swrm_dev_pm_ops = {
