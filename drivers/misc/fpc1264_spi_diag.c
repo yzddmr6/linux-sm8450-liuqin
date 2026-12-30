@@ -55,6 +55,7 @@ struct fpc1020_data {
 	wait_queue_head_t	irq_wait;
 	bool			irq_fired;
 	bool			powered;
+	bool			wake_enabled;
 };
 
 static int fpc1020_hw_reset(struct fpc1020_data *data)
@@ -164,6 +165,17 @@ free_bufs:
 	kfree(rx);
 	kfree(tx);
 	return ret;
+}
+
+static irqreturn_t fpc1020_irq_hard(int irq, void *dev_id)
+{
+	struct fpc1020_data *data = dev_id;
+
+	/* Only hold wakeup lock when waking from suspend, never on awake touches */
+	if (READ_ONCE(data->wake_enabled))
+		pm_wakeup_event(&data->spi->dev, 2000);
+
+	return IRQ_WAKE_THREAD;
 }
 
 static irqreturn_t fpc1020_irq_thread(int irq, void *dev_id)
@@ -538,7 +550,7 @@ static int fpc1020_probe(struct spi_device *spi)
 	if (spi->irq > 0) {
 		data->irq = spi->irq;
 		irq_set_status_flags(data->irq, IRQ_NOAUTOEN);
-		ret = devm_request_threaded_irq(dev, data->irq, NULL,
+		ret = devm_request_threaded_irq(dev, data->irq, fpc1020_irq_hard,
 						fpc1020_irq_thread,
 						IRQF_TRIGGER_RISING | IRQF_ONESHOT,
 						"fpc1020", data);
@@ -578,6 +590,7 @@ static int fpc1020_probe(struct spi_device *spi)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "Failed to register misc device\n");
 
+	device_init_wakeup(dev, true);
 	return 0;
 }
 
@@ -606,6 +619,13 @@ static int __maybe_unused fpc1020_suspend(struct device *dev)
 	struct fpc1020_data *data = dev_get_drvdata(dev);
 
 	mutex_lock(&data->power_lock);
+	if (data->users && data->powered && data->irq > 0 && device_may_wakeup(dev)) {
+		if (!enable_irq_wake(data->irq)) {
+			WRITE_ONCE(data->wake_enabled, true);
+			mutex_unlock(&data->power_lock);
+			return 0;
+		}
+	}
 	fpc1020_power_off(data);
 	mutex_unlock(&data->power_lock);
 
@@ -618,8 +638,12 @@ static int __maybe_unused fpc1020_resume(struct device *dev)
 	int ret = 0;
 
 	mutex_lock(&data->power_lock);
-	if (data->users)
+	if (data->wake_enabled) {
+		disable_irq_wake(data->irq);
+		WRITE_ONCE(data->wake_enabled, false);
+	} else if (data->users) {
 		ret = fpc1020_power_on(data);
+	}
 	mutex_unlock(&data->power_lock);
 
 	return ret;

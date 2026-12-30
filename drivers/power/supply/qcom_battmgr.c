@@ -16,6 +16,7 @@
 #include <linux/power_supply.h>
 #include <linux/pm.h>
 #include <linux/property.h>
+#include <linux/reboot.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
 #include <linux/math.h>
@@ -133,7 +134,12 @@ enum qcom_battmgr_variant {
 #define XM_ADAPTER_SVID			18
 #define XM_PD_VERIFIED			19
 #define XM_PDO2			20
+#define XM_INPUT_SUSPEND		37
 #define XM_FASTCHG_MODE			38
+#define XM_NIGHT_CHARGING		39
+#define XM_PEN_SOC			57
+#define XM_PEN_HALL3			58
+#define XM_PEN_HALL4			59
 /* M81 inserts BLANK_STATUS/SCREEN_CCTOG at 40/41 before SOC_DECIMAL. */
 #define XM_QUICK_CHARGE_TYPE		44
 #define XM_APDO_MAX			45
@@ -164,6 +170,7 @@ enum qcom_battmgr_variant {
 
 #define BATTMGR_WLS_PROPERTY_GET	0x34
 #define BATTMGR_WLS_PROPERTY_SET	0x35
+#define BATTMGR_SHUTDOWN_REQ_SET	0x37
 #define WLS_ONLINE			0
 #define WLS_VOLT_NOW			1
 #define WLS_VOLT_MAX			2
@@ -171,6 +178,10 @@ enum qcom_battmgr_variant {
 #define WLS_CURR_MAX			4
 #define WLS_TYPE			5
 #define WLS_BOOST_EN			6
+
+struct qcom_battmgr_shutdown_request {
+	struct pmic_glink_hdr hdr;
+};
 
 struct qcom_battmgr_enable_request {
 	struct pmic_glink_hdr hdr;
@@ -481,6 +492,7 @@ struct qcom_battmgr {
 	 * @lock is used to prevent concurrent power supply requests to the
 	 * firmware, as it then stops responding.
 	 */
+	struct notifier_block reboot_nb;
 	struct mutex lock;
 };
 
@@ -607,6 +619,8 @@ static bool qcom_battmgr_xm_set_allowed(u32 property)
 	case XM_VDM_CHARGER_TEMP:
 	case XM_VDM_VERIFIED:
 	case XM_VDM_REMOVE_COMPENSATION:
+	case XM_INPUT_SUSPEND:
+	case XM_NIGHT_CHARGING:
 		return true;
 	default:
 		return false;
@@ -1010,6 +1024,8 @@ QCOM_BATTMGR_XM_BOOL_ATTR(authentic, XM_AUTHENTIC);
 QCOM_BATTMGR_XM_BOOL_ATTR(slave_authentic, XM_SLAVE_AUTHENTIC);
 QCOM_BATTMGR_XM_BOOL_ATTR(verify_process, XM_VERIFY_PROCESS);
 QCOM_BATTMGR_XM_BOOL_ATTR(pd_verifed, XM_PD_VERIFIED);
+QCOM_BATTMGR_XM_BOOL_ATTR(input_suspend, XM_INPUT_SUSPEND);
+QCOM_BATTMGR_XM_BOOL_ATTR(night_charging, XM_NIGHT_CHARGING);
 
 #define QCOM_BATTMGR_XM_RO_ATTR(_name, _property, _fmt) \
 static ssize_t _name##_show(struct device *dev, \
@@ -1034,6 +1050,9 @@ QCOM_BATTMGR_XM_RO_ATTR(power_max, XM_POWER_MAX, "%u\n");
 QCOM_BATTMGR_XM_RO_ATTR(bq2597x_bus_current, XM_BQ2597X_BUS_CURRENT, "%u\n");
 QCOM_BATTMGR_XM_RO_ATTR(bq2597x_slave_bus_current, XM_BQ2597X_SLAVE_BUS_CURRENT, "%u\n");
 QCOM_BATTMGR_XM_RO_ATTR(bq2597x_bus_voltage, XM_BQ2597X_BUS_VOLTAGE, "%u\n");
+QCOM_BATTMGR_XM_RO_ATTR(pen_soc, XM_PEN_SOC, "%u\n");
+QCOM_BATTMGR_XM_RO_ATTR(pen_hall3, XM_PEN_HALL3, "%u\n");
+QCOM_BATTMGR_XM_RO_ATTR(pen_hall4, XM_PEN_HALL4, "%u\n");
 
 static const char * const qcom_battmgr_xm_usb_type_text[] = {
 	"Unknown", "SDP", "DCP", "CDP", "ACA", "C",
@@ -1144,6 +1163,11 @@ static DEVICE_ATTR_RW(thermal_level_requested);
 
 static struct attribute *qcom_battmgr_xiaomi_attrs[] = {
 	&dev_attr_thermal_level_requested.attr,
+	&dev_attr_input_suspend.attr,
+	&dev_attr_night_charging.attr,
+	&dev_attr_pen_soc.attr,
+	&dev_attr_pen_hall3.attr,
+	&dev_attr_pen_hall4.attr,
 	&dev_attr_request_vdm_cmd.attr,
 	&dev_attr_verify_slave_flag.attr,
 	&dev_attr_verify_digest.attr,
@@ -2365,6 +2389,11 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 	size_t payload_len = len - sizeof(struct pmic_glink_hdr);
 	unsigned int val;
 
+	if (opcode == BATTMGR_SHUTDOWN_REQ_SET) {
+		battmgr->error = 0;
+		goto out_complete;
+	}
+
 	if (payload_len < sizeof(__le32)) {
 		dev_warn(battmgr->dev, "invalid payload length for %#x: %zd\n",
 			 opcode, len);
@@ -2871,6 +2900,35 @@ static const struct of_device_id qcom_battmgr_of_variants[] = {
 
 static char *qcom_battmgr_battery[] = { "battery" };
 
+static int qcom_battmgr_shutdown_notify(struct notifier_block *nb,
+					unsigned long code, void *unused)
+{
+	struct qcom_battmgr *battmgr = container_of(nb, struct qcom_battmgr,
+						    reboot_nb);
+	struct qcom_battmgr_shutdown_request req = {
+		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
+		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
+		.hdr.opcode = cpu_to_le32(BATTMGR_SHUTDOWN_REQ_SET),
+	};
+	int ret;
+
+	if (code != SYS_POWER_OFF && code != SYS_RESTART)
+		return NOTIFY_DONE;
+	if (!READ_ONCE(battmgr->service_up))
+		return NOTIFY_DONE;
+
+	mutex_lock(&battmgr->lock);
+	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
+	mutex_unlock(&battmgr->lock);
+	if (ret)
+		dev_warn(battmgr->dev, "BC_SHUTDOWN_REQ_SET failed: %d\n", ret);
+	else
+		dev_info(battmgr->dev, "BC_SHUTDOWN_REQ_SET acknowledged (action=%lu)\n",
+			 code);
+
+	return NOTIFY_DONE;
+}
+
 static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			      const struct auxiliary_device_id *id)
 {
@@ -3016,6 +3074,12 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		if (ret)
 			return ret;
 		ret = devm_device_add_group(dev, &qcom_battmgr_xiaomi_group);
+		if (ret)
+			return ret;
+
+		battmgr->reboot_nb.notifier_call = qcom_battmgr_shutdown_notify;
+		battmgr->reboot_nb.priority = 255;
+		ret = devm_register_reboot_notifier(dev, &battmgr->reboot_nb);
 		if (ret)
 			return ret;
 
