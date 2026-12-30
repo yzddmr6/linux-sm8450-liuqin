@@ -1560,7 +1560,7 @@ int cs35l41_exit_hibernate(struct device *dev, struct regmap *regmap)
 			if (!ret)
 				break;
 
-			usleep_range(100, 200);
+			usleep_range(500, 1000);
 		}
 
 		if (j < wake_retries) {

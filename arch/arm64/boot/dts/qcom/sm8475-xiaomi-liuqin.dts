@@ -175,6 +175,10 @@
 		qcom,micbias3-microvolt = <2750000>;
 		qcom,micbias4-microvolt = <2750000>;
 
+		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
+		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
+		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
+
 		qcom,rx-device = <&wcd_rx>;
 		qcom,tx-device = <&wcd_tx>;
 
@@ -1058,7 +1062,14 @@
 	 */
 	audio-routing =
 		"AMIC1", "MIC BIAS1",
-		"TX SWR_INPUT0", "ADC1_OUTPUT";
+		"AMIC2", "MIC BIAS2",
+		"AMIC3", "MIC BIAS3",
+		"AMIC4", "MIC BIAS3",
+		"AMIC5", "MIC BIAS4",
+		"TX SWR_INPUT0", "ADC1_OUTPUT",
+		"TX SWR_INPUT1", "ADC2_OUTPUT",
+		"TX SWR_INPUT2", "ADC3_OUTPUT",
+		"TX SWR_INPUT3", "ADC4_OUTPUT";
 
 	pinctrl-names = "default", "sleep";
 	pinctrl-0 = <&tert_tdm_clk_active>, <&tert_tdm_ws_active>,
@@ -1125,6 +1136,7 @@
  * vdd-micb-supply / dmic pinctrl here.
  */
 &vamacro {
+	qcom,dmic-sample-rate = <600000>;
 	status = "okay";
 };
 
