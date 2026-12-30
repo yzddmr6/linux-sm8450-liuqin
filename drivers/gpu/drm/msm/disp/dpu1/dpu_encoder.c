@@ -215,6 +215,7 @@ struct dpu_encoder_virt {
 
 	/* DSC configuration */
 	struct drm_dsc_config *dsc;
+	bool dsc_configured;
 };
 
 #define to_dpu_encoder_virt(x) container_of(x, struct dpu_encoder_virt, base)
@@ -1217,6 +1218,7 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 	}
 
 	dpu_enc->dsc_mask = dsc_mask;
+	dpu_enc->dsc_configured = false;
 
 	if ((dpu_enc->disp_info.intf_type == INTF_WB && conn_state->writeback_job) ||
 	    dpu_enc->disp_info.intf_type == INTF_DP) {
@@ -1311,6 +1313,8 @@ void dpu_encoder_virt_runtime_resume(struct drm_encoder *drm_enc)
 	if (!dpu_enc->enabled)
 		goto out;
 
+	dpu_enc->dsc_configured = false;
+
 	if (dpu_enc->cur_slave && dpu_enc->cur_slave->ops.restore)
 		dpu_enc->cur_slave->ops.restore(dpu_enc->cur_slave);
 	if (dpu_enc->cur_master && dpu_enc->cur_master->ops.restore)
@@ -1331,6 +1335,7 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 
 	dpu_enc = to_dpu_encoder_virt(drm_enc);
 	dpu_enc->dsc = dpu_encoder_get_dsc_config(drm_enc);
+	dpu_enc->dsc_configured = false;
 
 	atomic_set(&dpu_enc->frame_done_timeout_cnt, 0);
 
@@ -1393,6 +1398,7 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 
 	mutex_lock(&dpu_enc->enc_lock);
 	dpu_enc->enabled = false;
+	dpu_enc->dsc_configured = false;
 
 	trace_dpu_enc_disable(DRMID(drm_enc));
 
@@ -1800,8 +1806,12 @@ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 			set_bit(i, dpu_enc->frame_busy_mask);
 
 		if (!phys->ops.needs_single_flush ||
-				!phys->ops.needs_single_flush(phys))
-			_dpu_encoder_trigger_flush(&dpu_enc->base, phys, 0x0);
+				!phys->ops.needs_single_flush(phys)) {
+			if (phys == dpu_enc->cur_master ||
+			    !dpu_enc->cur_master ||
+			    phys->hw_ctl != dpu_enc->cur_master->hw_ctl)
+				_dpu_encoder_trigger_flush(&dpu_enc->base, phys, 0x0);
+		}
 		else if (ctl->ops.get_pending_flush)
 			pending_flush |= ctl->ops.get_pending_flush(ctl);
 	}
@@ -2085,10 +2095,14 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc)
 		for (i = 0; i < dpu_enc->num_phys_encs; i++) {
 			dpu_encoder_helper_hw_reset(dpu_enc->phys_encs[i]);
 		}
+		dpu_enc->dsc_configured = false;
 	}
 
-	if (dpu_enc->dsc)
+	if (dpu_enc->dsc &&
+	    (dpu_enc->disp_info.is_cmd_mode || !dpu_enc->dsc_configured)) {
 		dpu_encoder_prep_dsc(dpu_enc, dpu_enc->dsc);
+		dpu_enc->dsc_configured = true;
+	}
 }
 
 /**
@@ -2313,6 +2327,7 @@ void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
 	if (dpu_enc->dsc) {
 		dpu_encoder_unprep_dsc(dpu_enc);
 		dpu_enc->dsc = NULL;
+		dpu_enc->dsc_configured = false;
 	}
 
 	intf_cfg.stream_sel = 0; /* Don't care value for video mode */
