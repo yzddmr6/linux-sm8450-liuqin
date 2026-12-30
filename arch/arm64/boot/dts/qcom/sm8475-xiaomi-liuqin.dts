@@ -2135,3 +2135,8 @@
 &crypto {
 	status = "disabled";
 };
+
+&ice {
+	/* Unclaimed on mainline; disabling allows gcc-sm8450 sync_state() to complete */
+	status = "disabled";
+};
