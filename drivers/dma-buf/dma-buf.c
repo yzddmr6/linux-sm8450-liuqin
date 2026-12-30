@@ -1612,6 +1612,38 @@ void dma_buf_vunmap_unlocked(struct dma_buf *dmabuf, struct iosys_map *map)
 }
 EXPORT_SYMBOL_NS_GPL(dma_buf_vunmap_unlocked, "DMA_BUF");
 
+#ifdef CONFIG_UDMABUF
+extern const struct dma_buf_ops udmabuf_ops;
+#endif
+#ifdef CONFIG_DMABUF_HEAPS_SYSTEM
+extern const struct dma_buf_ops system_heap_buf_ops;
+#endif
+
+/**
+ * dma_buf_is_cacheable_sysram - check if dmabuf backs normal write-back sysram
+ * @dmabuf: buffer to inspect
+ *
+ * Returns true for built-in exporters (udmabuf, system dma-heap) whose backing
+ * pages use normal write-back cached CPU mappings, allowing coherent GPU
+ * importers (e.g. Adreno process pagetables) to select IOMMU_CACHE without
+ * altering struct dma_buf_ops ABI for out-of-tree or separately built modules.
+ */
+bool dma_buf_is_cacheable_sysram(const struct dma_buf *dmabuf)
+{
+	if (!dmabuf || !dmabuf->ops)
+		return false;
+#ifdef CONFIG_UDMABUF
+	if (dmabuf->ops == &udmabuf_ops)
+		return true;
+#endif
+#ifdef CONFIG_DMABUF_HEAPS_SYSTEM
+	if (dmabuf->ops == &system_heap_buf_ops)
+		return true;
+#endif
+	return false;
+}
+EXPORT_SYMBOL_GPL(dma_buf_is_cacheable_sysram);
+
 #ifdef CONFIG_DEBUG_FS
 static int dma_buf_debug_show(struct seq_file *s, void *unused)
 {
