@@ -113,7 +113,6 @@
 		gpio = <&tlmm 53 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		regulator-boot-on;
-		regulator-always-on;
 	};
 
 	backlight_gpio_regulator_vsp: backlight-gpio-reg-vsp {
@@ -125,7 +124,6 @@
 		gpio = <&tlmm 66 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		regulator-boot-on;
-		regulator-always-on;
 	};
 
 	display_panel_dvdd_buck: display-panel-dvdd-buck {
@@ -136,7 +134,6 @@
 		gpio = <&tlmm 2 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		regulator-boot-on;
-		regulator-always-on;
 	};
 
 	display_panel_dvdd_ldo: display-panel-dvdd-ldo {
@@ -147,7 +144,6 @@
 		gpio = <&tlmm 93 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		regulator-boot-on;
-		regulator-always-on;
 	};
 
 	/*
@@ -784,9 +780,6 @@
 		compatible = "kinetic,ktz8866";
 		reg = <0x11>;
 
-		vddpos-supply = <&backlight_gpio_regulator_vsp>;
-		vddneg-supply = <&backlight_gpio_regulator_vsn>;
-
 		enable-gpios = <&tlmm 6 GPIO_ACTIVE_HIGH>;
 
 		current-num-sinks = <5>;
@@ -1264,8 +1257,10 @@
 		vddio-supply = <&pm8350c_l2>;
 		dvddbuck-supply = <&display_panel_dvdd_buck>;
 		dvddldo-supply = <&display_panel_dvdd_ldo>;
+		vsp-supply = <&backlight_gpio_regulator_vsp>;
+		vsn-supply = <&backlight_gpio_regulator_vsn>;
 
-		reset-gpios = <&tlmm 0 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 0 GPIO_ACTIVE_LOW>;
 		backlight = <&backlight>;
 
 		pinctrl-0 = <&sde_dsi_active>;

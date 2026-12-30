@@ -445,6 +445,10 @@ static int32_t nvt_write_firmware(const u8 *fwdata, size_t fwsize)
 	memset(fwbuf, 0, (NVT_TRANSFER_LEN+1));
 
 	for (list = 0; list < partition; list++) {
+		if (ts->is_panel_follower && !nvt_panel_is_on(ts)) {
+			ret = -EHOSTDOWN;
+			goto out;
+		}
 		/* initialize variable */
 		SRAM_addr = bin_map[list].SRAM_addr;
 		size = bin_map[list].size;
@@ -693,6 +697,8 @@ static int32_t nvt_download_firmware_hw_crc(void)
 			nvt_tx_auto_copy_mode();
 
 			ret = nvt_write_firmware(fw_entry->data, fw_entry->size);
+			if (ret == -EHOSTDOWN)
+				break;
 			if (ret) {
 				NVT_ERR("Write_Firmware failed. (%d)\n", ret);
 				goto fail;
@@ -705,6 +711,8 @@ static int32_t nvt_download_firmware_hw_crc(void)
 			}
 		} else {
 			ret = nvt_write_firmware(fw_entry->data, fw_entry->size);
+			if (ret == -EHOSTDOWN)
+				break;
 			if (ret) {
 				NVT_ERR("Write_Firmware failed. (%d)\n", ret);
 				goto fail;
@@ -848,7 +856,8 @@ int32_t nvt_update_firmware(const char *firmware_name)
 	else
 		ret = nvt_download_firmware();
 	if (ret) {
-		NVT_ERR("Download Firmware failed. (%d)\n", ret);
+		if (ret != -EHOSTDOWN)
+			NVT_ERR("Download Firmware failed. (%d)\n", ret);
 		goto download_fail;
 	}
 

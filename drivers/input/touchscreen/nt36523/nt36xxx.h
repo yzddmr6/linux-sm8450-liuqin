@@ -266,6 +266,7 @@ void nvt_set_dbgfw_status(bool enable);
 void nvt_match_fw(void);
 int32_t nvt_update_firmware(const char *firmware_name);
 int32_t nvt_update_firmware_no_eng_reset(const char *firmware_name);
+bool nvt_panel_is_on(struct nvt_ts_data *ts_core);
 int32_t nvt_check_fw_reset_state(RST_COMPLETE_STATE check_reset_state);
 int32_t nvt_get_fw_info(void);
 int32_t nvt_clear_fw_status(void);

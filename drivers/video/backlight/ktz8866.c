@@ -200,6 +200,23 @@ static void ktz8866_remove(struct i2c_client *client)
 	backlight_update_status(backlight_dev);
 }
 
+static void ktz8866_shutdown(struct i2c_client *client)
+{
+	struct backlight_device *backlight_dev = i2c_get_clientdata(client);
+	struct ktz8866 *ktz;
+
+	if (!backlight_dev)
+		return;
+
+	ktz = bl_get_data(backlight_dev);
+	backlight_dev->props.brightness = 0;
+	backlight_update_status(backlight_dev);
+	/* Panel already dropped vsp/vsn in nt36532_shutdown; cleanly reset KTZ8866. */
+	ktz8866_write(ktz, LCD_BIAS_CFG1, 0);
+	if (ktz->enable_gpio)
+		gpiod_set_value_cansleep(ktz->enable_gpio, 0);
+}
+
 static const struct i2c_device_id ktz8866_ids[] = {
 	{ "ktz8866", 0},
 	{ "ktz8866a", 1 },
@@ -223,6 +240,7 @@ static struct i2c_driver ktz8866_driver = {
 	},
 	.probe = ktz8866_probe,
 	.remove = ktz8866_remove,
+	.shutdown = ktz8866_shutdown,
 	.id_table = ktz8866_ids,
 };
 

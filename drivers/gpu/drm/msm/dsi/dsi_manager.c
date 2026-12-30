@@ -208,9 +208,8 @@ static int dsi_mgr_bridge_get_id(struct drm_bridge *bridge)
 	return dsi_bridge->id;
 }
 
-static int dsi_mgr_bridge_power_on(struct drm_bridge *bridge)
+static int dsi_mgr_power_on_id(int id)
 {
-	int id = dsi_mgr_bridge_get_id(bridge);
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
 	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
 	struct mipi_dsi_host *host = msm_dsi->host;
@@ -258,9 +257,8 @@ phy_en_fail:
 	return ret;
 }
 
-static void dsi_mgr_bridge_power_off(struct drm_bridge *bridge)
+static void dsi_mgr_power_off_id(int id)
 {
-	int id = dsi_mgr_bridge_get_id(bridge);
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
 	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
 	struct mipi_dsi_host *host = msm_dsi->host;
@@ -275,9 +273,16 @@ static void dsi_mgr_bridge_power_off(struct drm_bridge *bridge)
 	dsi_mgr_phy_disable(id);
 }
 
+static void dsi_mgr_pre_enable_id(int id);
+static void dsi_mgr_post_disable_id(int id);
+
 static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge)
 {
-	int id = dsi_mgr_bridge_get_id(bridge);
+	dsi_mgr_pre_enable_id(dsi_mgr_bridge_get_id(bridge));
+}
+
+static void dsi_mgr_pre_enable_id(int id)
+{
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
 	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
 	struct mipi_dsi_host *host = msm_dsi->host;
@@ -290,7 +295,7 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge)
 	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
 		return;
 
-	ret = dsi_mgr_bridge_power_on(bridge);
+	ret = dsi_mgr_power_on_id(id);
 	if (ret) {
 		dev_err(&msm_dsi->pdev->dev, "Power on failed: %d\n", ret);
 		return;
@@ -315,7 +320,7 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge)
 host1_en_fail:
 	msm_dsi_host_disable(host);
 host_en_fail:
-	dsi_mgr_bridge_power_off(bridge);
+	dsi_mgr_power_off_id(id);
 }
 
 void msm_dsi_manager_tpg_enable(void)
@@ -333,7 +338,11 @@ void msm_dsi_manager_tpg_enable(void)
 
 static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge)
 {
-	int id = dsi_mgr_bridge_get_id(bridge);
+	dsi_mgr_post_disable_id(dsi_mgr_bridge_get_id(bridge));
+}
+
+static void dsi_mgr_post_disable_id(int id)
+{
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
 	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
 	struct mipi_dsi_host *host = msm_dsi->host;
@@ -381,6 +390,33 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge)
 disable_phy:
 	dsi_mgr_phy_disable(id);
 }
+
+
+/*
+ * Quiesce (disable DSI hosts + 7nm PHYs to LP-00 / 0 V) and restore a DSI
+ * link during a panel's one-time boot-handoff power cycle so LP-11 (1.2 V)
+ * lanes do not back-power the DDIC through ESD clamps while rails are off.
+ */
+int msm_dsi_manager_panel_power_cycle_quiesce(struct mipi_dsi_host *host,
+					      bool quiesce)
+{
+	int id;
+
+	for (id = 0; id < DSI_MAX; id++) {
+		struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
+
+		if (msm_dsi && msm_dsi->host == host) {
+			if (quiesce)
+				dsi_mgr_post_disable_id(id);
+			else
+				dsi_mgr_pre_enable_id(id);
+			return 0;
+		}
+	}
+
+	return -ENODEV;
+}
+EXPORT_SYMBOL_GPL(msm_dsi_manager_panel_power_cycle_quiesce);
 
 static void dsi_mgr_bridge_mode_set(struct drm_bridge *bridge,
 		const struct drm_display_mode *mode,
