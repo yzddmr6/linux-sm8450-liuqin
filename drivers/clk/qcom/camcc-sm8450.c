@@ -963,19 +963,21 @@ static struct clk_rcg2 cam_cc_csi1phytimer_clk_src = {
 	},
 };
 
+static struct clk_init_data cam_cc_csi2phytimer_clk_src_init = {
+	.name = "cam_cc_csi2phytimer_clk_src",
+	.parent_data = cam_cc_parent_data_0,
+	.num_parents = ARRAY_SIZE(cam_cc_parent_data_0),
+	.flags = CLK_SET_RATE_PARENT,
+	.ops = &clk_rcg2_ops,
+};
+
 static struct clk_rcg2 cam_cc_csi2phytimer_clk_src = {
 	.cmd_rcgr = 0x15124,
 	.mnd_width = 0,
 	.hid_width = 5,
 	.parent_map = cam_cc_parent_map_0,
 	.freq_tbl = ftbl_cam_cc_csi0phytimer_clk_src,
-	.clkr.hw.init = &(const struct clk_init_data) {
-		.name = "cam_cc_csi2phytimer_clk_src",
-		.parent_data = cam_cc_parent_data_0,
-		.num_parents = ARRAY_SIZE(cam_cc_parent_data_0),
-		.flags = CLK_SET_RATE_PARENT,
-		.ops = &clk_rcg2_ops,
-	},
+	.clkr.hw.init = &cam_cc_csi2phytimer_clk_src_init,
 };
 
 static struct clk_init_data cam_cc_csi3phytimer_clk_src_init = {
@@ -1328,19 +1330,21 @@ static struct clk_rcg2 cam_cc_mclk4_clk_src = {
 	},
 };
 
+static struct clk_init_data cam_cc_mclk5_clk_src_init = {
+	.name = "cam_cc_mclk5_clk_src",
+	.parent_data = cam_cc_parent_data_1,
+	.num_parents = ARRAY_SIZE(cam_cc_parent_data_1),
+	.flags = CLK_SET_RATE_PARENT,
+	.ops = &clk_rcg2_ops,
+};
+
 static struct clk_rcg2 cam_cc_mclk5_clk_src = {
 	.cmd_rcgr = 0x1508c,
 	.mnd_width = 8,
 	.hid_width = 5,
 	.parent_map = cam_cc_parent_map_1,
 	.freq_tbl = ftbl_cam_cc_mclk0_clk_src,
-	.clkr.hw.init = &(const struct clk_init_data) {
-		.name = "cam_cc_mclk5_clk_src",
-		.parent_data = cam_cc_parent_data_1,
-		.num_parents = ARRAY_SIZE(cam_cc_parent_data_1),
-		.flags = CLK_SET_RATE_PARENT,
-		.ops = &clk_rcg2_ops,
-	},
+	.clkr.hw.init = &cam_cc_mclk5_clk_src_init,
 };
 
 static struct clk_rcg2 cam_cc_mclk6_clk_src = {
@@ -3130,6 +3134,8 @@ static int cam_cc_sm8450_probe(struct platform_device *pdev)
 		cam_cc_fast_ahb_clk_src_init.ops = &clk_rcg2_shared_ops;
 		cam_cc_ife_0_clk_src_init.ops = &clk_rcg2_shared_ops;
 		cam_cc_mclk2_clk_src_init.ops = &clk_rcg2_shared_ops;
+		cam_cc_mclk5_clk_src_init.ops = &clk_rcg2_shared_ops;
+		cam_cc_csi2phytimer_clk_src_init.ops = &clk_rcg2_shared_ops;
 
 		/* Enable HW clock control on these RCGs, as tested on liuqin. */
 		cam_cc_camnoc_axi_clk_src.hw_clk_ctrl = true;
@@ -3141,6 +3147,8 @@ static int cam_cc_sm8450_probe(struct platform_device *pdev)
 		cam_cc_cci_1_clk_src.hw_clk_ctrl = true;
 		cam_cc_cphy_rx_clk_src.hw_clk_ctrl = true;
 		cam_cc_csi3phytimer_clk_src.hw_clk_ctrl = true;
+		cam_cc_mclk5_clk_src.hw_clk_ctrl = true;
+		cam_cc_csi2phytimer_clk_src.hw_clk_ctrl = true;
 
 		/*
 		 * Use the SM8475 IFE_0 and TITAN_TOP GDSC descriptions tested on
