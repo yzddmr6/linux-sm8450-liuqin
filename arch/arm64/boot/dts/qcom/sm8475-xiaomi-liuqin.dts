@@ -626,6 +626,13 @@
 		};
 
 		/* FPC1264 VDD: retain the validated 2960000-3008000 uV HPM range. */
+		pm8350c_l7: ldo7 {
+			regulator-name = "pm8350c_l7";
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3544000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
 		pm8350c_l9: ldo9 {
 			regulator-name = "pm8350c_l9";
 			regulator-min-microvolt = <2960000>;
@@ -2018,6 +2025,8 @@
 		vdda-supply = <&camera_wide_avdd_ldo>;
 		vddd-supply = <&camera_wide_dvdd_ldo>;
 		vddio-supply = <&pm8350c_l1>;
+		afvdd-supply = <&pm8350c_l7>;
+		lens-focus = <&s5kjn1_vcm>;
 
 		pinctrl-names = "default";
 		pinctrl-0 = <&cam_sensor_mclk2_active &cam_sensor_active_rst0>;
@@ -2031,6 +2040,17 @@
 				remote-endpoint = <&camss_port3_ep>;
 			};
 		};
+	};
+
+	s5kjn1_vcm: camera-lens@0c {
+		compatible = "giantec,gt9764";
+		reg = <0x0c>;
+		vin-supply = <&pm8350c_l7>;
+		vdd-supply = <&pm8350c_l7>;
+		dongwoon,aac-mode = <2>;
+		dongwoon,clock-presc = <0>;
+		dongwoon,aac-timing = <42>;
+		status = "okay";
 	};
 };
 
@@ -2134,4 +2154,17 @@
 /* RAM standby candidate: qce holds an ALWAYS DDR vote without PM callbacks. */
 &crypto {
 	status = "disabled";
+};
+
+&pm8350c_flash {
+	status = "okay";
+
+	led-0 {
+		function = LED_FUNCTION_FLASH;
+		color = <LED_COLOR_ID_WHITE>;
+		led-sources = <1>;
+		led-max-microamp = <500000>;
+		flash-max-microamp = <1500000>;
+		flash-max-timeout-us = <1280000>;
+	};
 };
