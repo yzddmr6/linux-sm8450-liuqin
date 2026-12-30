@@ -55,6 +55,7 @@ bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len);
 int msm_dsi_manager_register(struct msm_dsi *msm_dsi);
 void msm_dsi_manager_unregister(struct msm_dsi *msm_dsi);
 void msm_dsi_manager_tpg_enable(void);
+int msm_dsi_manager_panel_power_cycle_quiesce(struct mipi_dsi_host *host, bool quiesce);
 
 /* dsi host */
 struct msm_dsi_host;

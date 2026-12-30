@@ -13,19 +13,50 @@
 #include <video/mipi_display.h>
 
 #include <drm/drm_mipi_dsi.h>
+#include <drm/drm_crtc.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/display/drm_dsc.h>
 #include <drm/display/drm_dsc_helper.h>
 
+/*
+ * Supply order and inter-rail delays from the vendor dsi_panel_pwr_supply_M81
+ * (upstream fix/v090-warm-reboot): up iovdd -> dvddbuck -> dvddldo -> vsp -> vsn,
+ * down in reverse with RESX asserted low first.
+ */
+static const struct {
+	const char *name;
+	unsigned int post_on_ms;
+	unsigned int post_off_ms;
+} nt36532_supplies[] = {
+	{ "vddio",    2, 2 },
+	{ "dvddbuck", 0, 2 },
+	{ "dvddldo",  2, 0 },
+	{ "vsp",      2, 2 },
+	{ "vsn",      2, 2 },
+};
+
+#if IS_BUILTIN(CONFIG_DRM_MSM)
+extern int msm_dsi_manager_panel_power_cycle_quiesce(struct mipi_dsi_host *host,
+						     bool quiesce);
+#else
+static inline int msm_dsi_manager_panel_power_cycle_quiesce(struct mipi_dsi_host *host,
+							    bool quiesce)
+{
+	return 0;
+}
+#endif
+
 struct nt36532 {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi[2];
 	const struct panel_desc *desc;
 	struct drm_dsc_config dsc;
-	struct regulator_bulk_data supplies[3];
+	struct regulator_bulk_data supplies[ARRAY_SIZE(nt36532_supplies)];
 	struct gpio_desc *reset_gpio;
+	bool owns_power;
+	struct drm_connector *connector;
 };
 
 static inline struct nt36532 *
@@ -37,7 +68,8 @@ to_nt36532(struct drm_panel *panel)
 struct panel_desc {
 	unsigned long mode_flags;
 	enum mipi_dsi_pixel_format format;
-	struct drm_display_mode drm_mode;
+	const struct drm_display_mode *modes;
+	unsigned int num_modes;
 
 	const struct mipi_dsi_device_info dsi_info;
 	int (*init_sequence)(struct nt36532 *ctx);
@@ -50,15 +82,19 @@ static struct mipi_dsi_device *nt36532_cmd_dsi(struct nt36532 *ctx)
 	return ctx->dsi[1] ?: ctx->dsi[0];
 }
 
+/*
+ * RESX is active-low in DT. Logical 1 = asserted (physically LOW),
+ * logical 0 = released (physically HIGH): assert, release, assert, release.
+ */
 static void pipa_reset(struct nt36532 *ctx)
 {
-	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-	usleep_range(12000, 13000);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	usleep_range(12000, 13000);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
 	usleep_range(12000, 13000);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	usleep_range(12000, 13000);
+	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
 	usleep_range(12000, 13000);
 }
 
@@ -70,6 +106,42 @@ static void yudi_reset(struct nt36532 *ctx)
 	usleep_range(3000, 4000);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
 	usleep_range(15000, 16000);
+}
+
+static void nt36532_sleep_ms(unsigned int ms)
+{
+	if (ms)
+		usleep_range(ms * 1000, ms * 1000 + 1000);
+}
+
+static int nt36532_power_on(struct nt36532 *ctx)
+{
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(nt36532_supplies); i++) {
+		ret = regulator_enable(ctx->supplies[i].consumer);
+		if (ret < 0) {
+			while (--i >= 0)
+				regulator_disable(ctx->supplies[i].consumer);
+			return ret;
+		}
+		nt36532_sleep_ms(nt36532_supplies[i].post_on_ms);
+	}
+
+	return 0;
+}
+
+static void nt36532_power_off(struct nt36532 *ctx)
+{
+	int i;
+
+	/* Assert RESX (physically LOW) before dropping any rail. */
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+
+	for (i = ARRAY_SIZE(nt36532_supplies) - 1; i >= 0; i--) {
+		regulator_disable(ctx->supplies[i].consumer);
+		nt36532_sleep_ms(nt36532_supplies[i].post_off_ms);
+	}
 }
 
 static int pipa_init_sequence(struct nt36532 *ctx)
@@ -270,8 +342,25 @@ static int pipa_init_sequence(struct nt36532 *ctx)
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb3, 0x40);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb2, 0x91);
+	{
+		int vref = 120;
+		if (ctx->connector && ctx->connector->state && ctx->connector->state->crtc &&
+		    ctx->connector->state->crtc->state) {
+			const struct drm_display_mode *am = &ctx->connector->state->crtc->state->adjusted_mode;
+			if (am->clock)
+				vref = drm_mode_vrefresh(am);
+		}
+		if (vref >= 140) {
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb3, 0x00);
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb2, 0x00);
+		} else if (vref == 120 || vref == 60) {
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb3, 0x40);
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb2, 0x91);
+		} else {
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb3, 0x80);
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb2, 0x00);
+		}
+	}
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x90, 0x03);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x91,
 			       0x89, 0x28, 0x00, 0x14, 0xd2, 0x00, 0x01, 0xf4,
@@ -416,19 +505,39 @@ static int yudi_init_sequence(struct nt36532 *ctx)
 	return dsi_ctx.accum_err;
 }
 
-static const struct drm_display_mode pipa_mode_120 = {
-	.clock = (1800 + 200 + 4 + 92) * (2880 + 26 + 2 + 214) * 120 / 1000,
-	.hdisplay = 1800,
-	.hsync_start = 1800 + 200,
-	.hsync_end = 1800 + 200 + 4,
-	.htotal = 1800 + 200 + 4 + 92,
-	.vdisplay = 2880,
-	.vsync_start = 2880 + 26,
-	.vsync_end = 2880 + 26 + 2,
-	.vtotal = 2880 + 26 + 2 + 214,
-	.width_mm = 148,
-	.height_mm = 237,
-	.type = DRM_MODE_TYPE_DRIVER,
+/*
+ * All 7 factory DFPS refresh rates for Xiaomi Pad 6 Pro (liuqin m81_42_02_0b):
+ * 120 Hz (preferred), 144 Hz, 90 Hz, 60 Hz, 50 Hz, 48 Hz, 30 Hz.
+ * Lower rates use dfps_immediate_porch_mode_vfp (constant 120 Hz pixel clock,
+ * extended VFP only) matching stock dtbo_a #15.
+ */
+#define PIPA_HTOTAL		(1800 + 200 + 4 + 92)
+#define PIPA_CLK_120		(PIPA_HTOTAL * (2880 + 26 + 2 + 214) * 120 / 1000)
+#define PIPA_CLK_144		(PIPA_HTOTAL * (2880 + 26 + 2 + 214) * 144 / 1000)
+
+#define PIPA_MODE(_clk, _vfp, _flags) { \
+	.clock = (_clk), \
+	.hdisplay = 1800, \
+	.hsync_start = 1800 + 200, \
+	.hsync_end = 1800 + 200 + 4, \
+	.htotal = PIPA_HTOTAL, \
+	.vdisplay = 2880, \
+	.vsync_start = 2880 + (_vfp), \
+	.vsync_end = 2880 + (_vfp) + 2, \
+	.vtotal = 2880 + (_vfp) + 2 + 214, \
+	.width_mm = 148, \
+	.height_mm = 237, \
+	.type = DRM_MODE_TYPE_DRIVER | (_flags), \
+}
+
+static const struct drm_display_mode pipa_modes[] = {
+	PIPA_MODE(PIPA_CLK_120, 26,   DRM_MODE_TYPE_PREFERRED), /* 120 Hz */
+	PIPA_MODE(PIPA_CLK_144, 26,   0),                       /* 144 Hz */
+	PIPA_MODE(PIPA_CLK_120, 1067, 0),                       /*  90 Hz */
+	PIPA_MODE(PIPA_CLK_120, 3148, 0),                       /*  60 Hz */
+	PIPA_MODE(PIPA_CLK_120, 4397, 0),                       /*  50 Hz */
+	PIPA_MODE(PIPA_CLK_120, 4709, 0),                       /*  48 Hz */
+	PIPA_MODE(PIPA_CLK_120, 9392, 0),                       /*  30 Hz */
 };
 
 static const struct drm_display_mode yudi_mode_120 = {
@@ -466,7 +575,8 @@ static const struct panel_desc pipa_desc = {
 	},
 	.format = MIPI_DSI_FMT_RGB888,
 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_CLOCK_NON_CONTINUOUS,
-	.drm_mode = pipa_mode_120,
+	.modes = pipa_modes,
+	.num_modes = ARRAY_SIZE(pipa_modes),
 	.init_sequence = pipa_init_sequence,
 	.reset_sequence = pipa_reset
 };
@@ -491,7 +601,8 @@ static const struct panel_desc yudi_desc = {
 	},
 	.format = MIPI_DSI_FMT_RGB888,
 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST | MIPI_DSI_CLOCK_NON_CONTINUOUS | MIPI_DSI_MODE_LPM,
-	.drm_mode = yudi_mode_120,
+	.modes = &yudi_mode_120,
+	.num_modes = 1,
 	.init_sequence = yudi_init_sequence,
 	.reset_sequence = yudi_reset
 };
@@ -528,13 +639,59 @@ static int nt36532_prepare(struct drm_panel *panel)
 	struct drm_dsc_picture_parameter_set pps;
 	int ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
-	if (ret < 0) {
-		dev_err(dev, "Failed to enable regulators: %d\n", ret);
-		return ret;
-	}
+	/*
+	 * First prepare after bootloader handoff: ABL leaves the panel powered
+	 * and scanning out via regulator-boot-on. Take over the 5 rails, send
+	 * DCS Display-Off (0x28) + Sleep-In (0x10) while RESX is still released,
+	 * power all 5 rails down in exact reverse vendor order, and allow a full
+	 * 50 ms capacitor discharge before cold-starting the DDIC.
+	 */
+	if (!ctx->owns_power) {
+		int qret;
 
-	msleep(120);
+		ret = nt36532_power_on(ctx);
+		if (ret < 0) {
+			dev_err(dev, "Failed to take over regulators: %d\n", ret);
+			return ret;
+		}
+		ctx->dsi[0]->mode_flags |= MIPI_DSI_MODE_LPM;
+		if (ctx->dsi[1])
+			ctx->dsi[1]->mode_flags |= MIPI_DSI_MODE_LPM;
+		ret = nt36532_off(ctx);
+		if (ret < 0)
+			dev_info(dev, "Boot handoff DCS sleep-in returned %d (continuing power-cycle)\n", ret);
+		/*
+		 * Strict NT36532 power-off/on sequencing (V_MIPI <= VDDIO + 0.3 V):
+		 * 1) Drop both DSI hosts + 7nm PHYs to LP-00 (0 V) BEFORE dropping rails.
+		 * 2) Assert RESX LOW and power off all 5 rails in reverse vendor order.
+		 * 3) Discharge 350 ms at 0 V across rails and all 20 MIPI lanes.
+		 * 4) Power on all 5 rails in vendor order + 120 ms settle BEFORE raising
+		 *    DSI PHYs back to LP-11, preventing ESD-clamp latchup (0xA0 0x01).
+		 */
+		qret = msm_dsi_manager_panel_power_cycle_quiesce(ctx->dsi[0]->host, true);
+		if (qret)
+			dev_warn(dev, "DSI quiesce during boot handoff failed: %d\n", qret);
+		nt36532_power_off(ctx);
+		msleep(350);
+		ret = nt36532_power_on(ctx);
+		if (ret < 0) {
+			if (!qret)
+				msm_dsi_manager_panel_power_cycle_quiesce(ctx->dsi[0]->host, false);
+			dev_err(dev, "Failed to re-enable regulators: %d\n", ret);
+			return ret;
+		}
+		msleep(120);
+		if (!qret)
+			msm_dsi_manager_panel_power_cycle_quiesce(ctx->dsi[0]->host, false);
+		ctx->owns_power = true;
+	} else {
+		ret = nt36532_power_on(ctx);
+		if (ret < 0) {
+			dev_err(dev, "Failed to enable regulators: %d\n", ret);
+			return ret;
+		}
+		msleep(120);
+	}
 
 	ctx->dsi[0]->mode_flags |= MIPI_DSI_MODE_LPM;
 	if (ctx->dsi[1])
@@ -569,8 +726,7 @@ static int nt36532_prepare(struct drm_panel *panel)
 	return 0;
 
 fail:
-	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-	regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
+	nt36532_power_off(ctx);
 	return ret;
 }
 
@@ -627,8 +783,7 @@ static int nt36532_unprepare(struct drm_panel *panel)
 	if (ctx->dsi[1])
 		ctx->dsi[1]->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
-	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-	regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
+	nt36532_power_off(ctx);
 
 	return 0;
 }
@@ -637,9 +792,27 @@ static int nt36532_get_modes(struct drm_panel *panel,
 					struct drm_connector *connector)
 {
 	struct nt36532 *ctx = to_nt36532(panel);
-	const struct drm_display_mode *mode;
-	mode = &(ctx->desc->drm_mode);
-	return drm_connector_helper_get_modes_fixed(connector, mode);
+	struct drm_display_mode *mode;
+	unsigned int i;
+	int count = 0;
+
+	ctx->connector = connector;
+
+	for (i = 0; i < ctx->desc->num_modes; i++) {
+		mode = drm_mode_duplicate(connector->dev, &ctx->desc->modes[i]);
+		if (!mode)
+			return -ENOMEM;
+		drm_mode_set_name(mode);
+		drm_mode_probed_add(connector, mode);
+		count++;
+	}
+
+	if (ctx->desc->num_modes) {
+		connector->display_info.width_mm = ctx->desc->modes[0].width_mm;
+		connector->display_info.height_mm = ctx->desc->modes[0].height_mm;
+	}
+
+	return count;
 }
 
 static const struct drm_panel_funcs nt36532_panel_funcs = {
@@ -662,15 +835,15 @@ static int nt36532_probe(struct mipi_dsi_device *dsi)
 	if (!ctx)
 		return -ENOMEM;
 
-	ctx->supplies[0].supply = "vddio";
-	ctx->supplies[1].supply = "dvddbuck";
-	ctx->supplies[2].supply = "dvddldo";
+	for (i = 0; i < ARRAY_SIZE(nt36532_supplies); i++)
+		ctx->supplies[i].supply = nt36532_supplies[i].name;
 	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(ctx->supplies),
 				      ctx->supplies);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "Failed to get regulators\n");
 
-	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	/* Keep RESX deasserted (physically HIGH) until first prepare sends DCS Sleep-In. */
+	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(ctx->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
 				     "Failed to get reset-gpios\n");
@@ -751,6 +924,24 @@ static void nt36532_remove(struct mipi_dsi_device *dsi)
 	drm_panel_remove(&ctx->panel);
 }
 
+static void nt36532_shutdown(struct mipi_dsi_device *dsi)
+{
+	struct nt36532 *ctx = mipi_dsi_get_drvdata(dsi);
+
+	if (!ctx || dsi != ctx->dsi[0])
+		return;
+
+	/*
+	 * Idempotent safety net after msm_kms_shutdown(): guarantee DCS
+	 * Display-Off/Sleep-In, RESX physically LOW, all 5 rails off in exact
+	 * reverse vendor order, and full capacitor discharge before PSCI reset.
+	 */
+	drm_panel_disable(&ctx->panel);
+	drm_panel_unprepare(&ctx->panel);
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	msleep(80);
+}
+
 static const struct of_device_id nt36532_of_match[] = {
 	{
 		.compatible = "xiaomi,pipa-nt36532",
@@ -767,6 +958,7 @@ MODULE_DEVICE_TABLE(of, nt36532_of_match);
 static struct mipi_dsi_driver nt36532_driver = {
 	.probe = nt36532_probe,
 	.remove = nt36532_remove,
+	.shutdown = nt36532_shutdown,
 	.driver = {
 		.name = "panel-nt36532",
 		.of_match_table = nt36532_of_match,
