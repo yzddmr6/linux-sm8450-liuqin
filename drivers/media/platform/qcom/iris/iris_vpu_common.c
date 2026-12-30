@@ -174,15 +174,18 @@ int iris_vpu_prepare_pc(struct iris_core *core)
 	u32 ctrl_status, val = 0;
 	int ret;
 
-	ctrl_status = readl(core->reg_base + CTRL_STATUS);
+	ret = readl_poll_timeout(core->reg_base + CTRL_STATUS, ctrl_status,
+				 (ctrl_status & CTRL_STATUS_PC_READY) ||
+				 ((ctrl_status & BIT(30)) &&
+				  (readl(core->reg_base + WRAPPER_TZ_CPU_STATUS) & BIT(0))),
+				 250, 10000);
 	pc_ready = ctrl_status & CTRL_STATUS_PC_READY;
 	idle_status = ctrl_status & BIT(30);
 	if (pc_ready)
 		return 0;
 
-	wfi_status = readl(core->reg_base + WRAPPER_TZ_CPU_STATUS);
-	wfi_status &= BIT(0);
-	if (!wfi_status || !idle_status)
+	wfi_status = readl(core->reg_base + WRAPPER_TZ_CPU_STATUS) & BIT(0);
+	if (ret || !wfi_status || !idle_status)
 		goto skip_power_off;
 
 	ret = core->hfi_ops->sys_pc_prep(core);
