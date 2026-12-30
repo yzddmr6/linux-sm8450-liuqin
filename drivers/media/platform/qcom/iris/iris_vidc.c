@@ -10,6 +10,7 @@
 #include <media/videobuf2-dma-contig.h>
 
 #include "iris_vidc.h"
+#include "iris_hfi_gen2.h"
 #include "iris_instance.h"
 #include "iris_vdec.h"
 #include "iris_vb2.h"
@@ -117,6 +118,8 @@ iris_m2m_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_
 	dst_vq->drv_priv = inst;
 	dst_vq->buf_struct_size = sizeof(struct iris_buffer);
 	dst_vq->min_reqbufs_allocation = MIN_BUFFERS;
+	if (inst->core->iris_platform_data->get_instance == iris_hfi_gen2_get_instance)
+		dst_vq->max_num_buffers = DEFAULT_MAX_HOST_BUF_COUNT;
 	dst_vq->dev = inst->core->dev;
 	dst_vq->lock = &inst->ctx_q_lock;
 
