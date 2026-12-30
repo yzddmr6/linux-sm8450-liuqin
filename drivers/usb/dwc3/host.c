@@ -13,9 +13,7 @@
 #include <linux/usb.h>
 #include <linux/usb/hcd.h>
 
-#include "../host/xhci-port.h"
-#include "../host/xhci-ext-caps.h"
-#include "../host/xhci-caps.h"
+#include "../host/xhci.h"
 #include "../host/xhci-plat.h"
 #include "core.h"
 
@@ -74,8 +72,33 @@ static void dwc3_xhci_plat_start(struct usb_hcd *hcd)
 	dwc3_enable_susphy(dwc, true);
 }
 
+static int dwc3_xhci_plat_resume_quirk(struct usb_hcd *hcd)
+{
+	struct platform_device *pdev;
+	struct xhci_plat_priv *priv;
+	struct dwc3 *dwc;
+
+	if (!usb_hcd_is_primary_hcd(hcd))
+		return 0;
+
+	pdev = to_platform_device(hcd->self.controller);
+	priv = hcd_to_xhci_priv(hcd);
+	dwc = dev_get_drvdata(pdev->dev.parent);
+
+	/*
+	 * When DWC3 is not a wakeup source, dwc3_suspend_common() calls
+	 * dwc3_core_exit() and dwc3_resume_common() runs dwc3_core_soft_reset()
+	 * after power-domain collapse. Signal xhci_resume() that controller
+	 * state was lost so it reinitializes cleanly instead of issuing CMD_CRS
+	 * on a reset core (which causes SMMU faults and Host System Error).
+	 */
+	priv->power_lost = dwc && !device_may_wakeup(dwc->dev);
+	return 0;
+}
+
 static const struct xhci_plat_priv dwc3_xhci_plat_quirk = {
 	.plat_start = dwc3_xhci_plat_start,
+	.resume_quirk = dwc3_xhci_plat_resume_quirk,
 };
 
 static void dwc3_host_fill_xhci_irq_res(struct dwc3 *dwc,

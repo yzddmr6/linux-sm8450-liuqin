@@ -3,6 +3,7 @@
  * Copyright (c) 2023, Linaro Limited
  */
 
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/i2c.h>
 #include <linux/gpio/consumer.h>
@@ -133,13 +134,16 @@ static int i2c_eusb2_repeater_init(struct phy *phy)
 {
 	struct i2c_eusb2_repeater *rptr = phy_get_drvdata(phy);
 	const struct i2c_repeater_chip *chip = rptr->chip;
-	int ret;
-	u8 reg_val;
+	int ret, attempt;
+	u8 reg_val = 0;
 
 	if (rptr->power_enabled) {
 		dev_info(rptr->dev, "regulators are already on\n");
 		return 0;
 	}
+
+	/* Hold RST_N physically low while rails ramp (DTS uses GPIO_ACTIVE_HIGH). */
+	gpiod_set_value_cansleep(rptr->reset_gpiod, 0);
 
 	ret = regulator_set_load(rptr->vdd18, EUSB2_1P8_HPM_LOAD);
 	if (ret < 0) {
@@ -164,7 +168,7 @@ static int i2c_eusb2_repeater_init(struct phy *phy)
 	ret = regulator_set_load(rptr->vdd3, EUSB2_3P0_HPM_LOAD);
 	if (ret < 0) {
 		dev_err(rptr->dev, "Unable to set HPM of vdd3: %d\n", ret);
-		return ret;
+		goto err_disable_vdd18;
 	}
 
 	ret = regulator_set_voltage(rptr->vdd3, EUSB2_3P0_VOL_MIN,
@@ -172,32 +176,60 @@ static int i2c_eusb2_repeater_init(struct phy *phy)
 	if (ret) {
 		dev_err(rptr->dev,
 				"Unable to set voltage for vdd3: %d\n", ret);
-		return ret;
+		goto err_disable_vdd18;
 	}
 
 	ret = regulator_enable(rptr->vdd3);
 	if (ret) {
 		dev_err(rptr->dev, "Unable to enable vdd3: %d\n", ret);
-		return ret;
+		goto err_disable_vdd18;
 	}
+
+	/* Allow LDO rails to settle, release RST_N, and wait for POR before I2C. */
+	usleep_range(1000, 1500);
+	gpiod_set_value_cansleep(rptr->reset_gpiod, 1);
+	usleep_range(5000, 6000);
 
 	rptr->power_enabled = true;
 	pr_debug("I2C eUSB2 repeater regulators are turned on\n");
 
-	switch (chip->repeater_type) {
-	case TI_REPEATER:
-		eusb2_i2c_read_reg(rptr, REV_ID, &reg_val);
-		break;
-	case NXP_REPEATER:
-		eusb2_i2c_read_reg(rptr, REVISION_ID, &reg_val);
-		break;
-	default:
-		dev_err(rptr->dev, "Invalid repeater\n");
+	for (attempt = 0; attempt < 3; attempt++) {
+		switch (chip->repeater_type) {
+		case TI_REPEATER:
+			ret = eusb2_i2c_read_reg(rptr, REV_ID, &reg_val);
+			break;
+		case NXP_REPEATER:
+			ret = eusb2_i2c_read_reg(rptr, REVISION_ID, &reg_val);
+			break;
+		default:
+			dev_err(rptr->dev, "Invalid repeater\n");
+			ret = -EINVAL;
+			break;
+		}
+		if (!ret)
+			break;
+		usleep_range(2000, 3000);
+	}
+
+	if (ret) {
+		dev_err(rptr->dev, "eUSB2 repeater I2C init failed: %d\n", ret);
+		gpiod_set_value_cansleep(rptr->reset_gpiod, 0);
+		regulator_disable(rptr->vdd3);
+		regulator_set_voltage(rptr->vdd3, 0, EUSB2_3P0_VOL_MAX);
+		regulator_set_load(rptr->vdd3, 0);
+		rptr->power_enabled = false;
+		goto err_disable_vdd18;
 	}
 
 	dev_info(rptr->dev, "eUSB2 repeater version = 0x%x\n", reg_val);
 	dev_info(rptr->dev, "eUSB2 repeater init\n");
 
+	return 0;
+
+err_disable_vdd18:
+	regulator_disable(rptr->vdd18);
+	regulator_set_voltage(rptr->vdd18, 0, EUSB2_1P8_VOL_MAX);
+	regulator_set_load(rptr->vdd18, 0);
 	return ret;
 }
 
@@ -228,6 +260,12 @@ static int i2c_eusb2_repeater_exit(struct phy *phy)
 {
 	struct i2c_eusb2_repeater *rptr = phy_get_drvdata(phy);
 	int ret;
+
+	if (!rptr->power_enabled)
+		return 0;
+
+	/* Drive RST_N physically low before cutting rails to avoid back-powering. */
+	gpiod_set_value_cansleep(rptr->reset_gpiod, 0);
 
 	ret = regulator_disable(rptr->vdd3);
 	if (ret)
