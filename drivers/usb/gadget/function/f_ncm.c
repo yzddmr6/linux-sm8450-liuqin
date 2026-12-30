@@ -1435,6 +1435,7 @@ static int ncm_bind(struct usb_configuration *c, struct usb_function *f)
 	int			status = 0;
 	struct usb_ep		*ep;
 	struct f_ncm_opts	*ncm_opts;
+	bool			attached_net = false;
 
 	if (!can_support_ecm(cdev->gadget))
 		return -EINVAL;
@@ -1451,17 +1452,21 @@ static int ncm_bind(struct usb_configuration *c, struct usb_function *f)
 	}
 
 	mutex_lock(&ncm_opts->lock);
-	gether_set_gadget(ncm_opts->net, cdev->gadget);
-	if (!ncm_opts->bound) {
-		ncm_opts->net->mtu = (ncm_opts->max_segment_size - ETH_HLEN);
-		status = gether_register_netdev(ncm_opts->net);
+	if (ncm_opts->bind_count == 0) {
+		if (!device_is_registered(&ncm_opts->net->dev)) {
+			ncm_opts->net->mtu = (ncm_opts->max_segment_size - ETH_HLEN);
+			gether_set_gadget(ncm_opts->net, cdev->gadget);
+			status = gether_register_netdev(ncm_opts->net);
+		} else {
+			status = gether_attach_gadget(ncm_opts->net, cdev->gadget);
+		}
+		if (!status)
+			attached_net = true;
 	}
 	mutex_unlock(&ncm_opts->lock);
 
 	if (status)
 		goto fail;
-
-	ncm_opts->bound = true;
 
 	us = usb_gstrings_attach(cdev, ncm_strings,
 				 ARRAY_SIZE(ncm_string_defs));
@@ -1561,12 +1566,17 @@ static int ncm_bind(struct usb_configuration *c, struct usb_function *f)
 
 	hrtimer_setup(&ncm->task_timer, ncm_tx_timeout, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
 
+	ncm_opts->bind_count++;
+	attached_net = false;
+
 	DBG(cdev, "CDC Network: IN/%s OUT/%s NOTIFY/%s\n",
 			ncm->port.in_ep->name, ncm->port.out_ep->name,
 			ncm->notify->name);
 	return 0;
 
 fail:
+	if (attached_net)
+		gether_detach_gadget(ncm_opts->net);
 	kfree(f->os_desc_table);
 	f->os_desc_n = 0;
 
@@ -1665,7 +1675,7 @@ static void ncm_free_inst(struct usb_function_instance *f)
 	struct f_ncm_opts *opts;
 
 	opts = container_of(f, struct f_ncm_opts, func_inst);
-	if (opts->bound)
+	if (device_is_registered(&opts->net->dev))
 		gether_cleanup(netdev_priv(opts->net));
 	else
 		free_netdev(opts->net);
@@ -1728,6 +1738,7 @@ static void ncm_free(struct usb_function *f)
 static void ncm_unbind(struct usb_configuration *c, struct usb_function *f)
 {
 	struct f_ncm *ncm = func_to_ncm(f);
+	struct f_ncm_opts *ncm_opts = container_of(f->fi, struct f_ncm_opts, func_inst);
 
 	DBG(c->cdev, "ncm unbind\n");
 
@@ -1746,6 +1757,10 @@ static void ncm_unbind(struct usb_configuration *c, struct usb_function *f)
 
 	kfree(ncm->notify_req->buf);
 	usb_ep_free_request(ncm->notify, ncm->notify_req);
+
+	ncm_opts->bind_count--;
+	if (ncm_opts->bind_count == 0)
+		gether_detach_gadget(ncm_opts->net);
 }
 
 static struct usb_function *ncm_alloc(struct usb_function_instance *fi)

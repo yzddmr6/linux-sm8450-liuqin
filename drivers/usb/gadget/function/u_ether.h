@@ -149,6 +149,9 @@ static inline struct net_device *gether_setup_default(void)
  * This associates one ethernet-over-usb link with a gadget.
  */
 void gether_set_gadget(struct net_device *net, struct usb_gadget *g);
+int gether_attach_gadget(struct net_device *net, struct usb_gadget *g);
+void gether_detach_gadget(struct net_device *net);
+DEFINE_FREE(detach_gadget, struct net_device *, if (_T) gether_detach_gadget(_T))
 
 /**
  * gether_set_dev_addr - initialize an ethernet-over-usb link with eth address
