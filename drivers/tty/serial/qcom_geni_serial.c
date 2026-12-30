@@ -2041,9 +2041,21 @@ static int qcom_geni_serial_suspend(struct device *dev)
 	 */
 	disable_irq(uport->irq);
 	ret = uart_suspend_port(private_data->drv, uport);
-	if (ret)
+	if (ret) {
 		enable_irq(uport->irq);
-	return ret;
+		return ret;
+	}
+
+	if (!uart_console(uport) || console_suspend_enabled) {
+		ret = pm_runtime_force_suspend(dev);
+		if (ret) {
+			uart_resume_port(private_data->drv, uport);
+			enable_irq(uport->irq);
+			return ret;
+		}
+	}
+
+	return 0;
 }
 
 static int qcom_geni_serial_resume(struct device *dev)
@@ -2052,6 +2064,12 @@ static int qcom_geni_serial_resume(struct device *dev)
 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
 	struct uart_port *uport = &port->uport;
 	struct qcom_geni_private_data *private_data = uport->private_data;
+
+	if (!uart_console(uport) || console_suspend_enabled) {
+		ret = pm_runtime_force_resume(dev);
+		if (ret)
+			return ret;
+	}
 
 	ret = uart_resume_port(private_data->drv, uport);
 	enable_irq(uport->irq);
