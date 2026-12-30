@@ -468,6 +468,16 @@ static int snps_eusb2_hsphy_init(struct phy *p)
 		goto disable_vreg;
 	}
 
+	/* Restore repeater tuning overrides after power-cycle (e.g. s2idle). */
+	if (phy->repeater && phy->mode != PHY_MODE_INVALID) {
+		ret = phy_set_mode_ext(phy->repeater, phy->mode, 0);
+		if (ret) {
+			dev_err(&p->dev, "repeater set_mode(%d) failed: %d\n",
+				phy->mode, ret);
+			goto exit_repeater;
+		}
+	}
+
 	ret = clk_bulk_prepare_enable(phy->data->num_clks, phy->clks);
 	if (ret) {
 		dev_err(&p->dev, "failed to enable ref clock: %d\n", ret);
