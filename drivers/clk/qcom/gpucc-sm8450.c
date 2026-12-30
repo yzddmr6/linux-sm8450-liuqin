@@ -76,6 +76,7 @@ static struct clk_alpha_pll gpu_cc_pll0 = {
 				.index = DT_BI_TCXO,
 			},
 			.num_parents = 1,
+			.flags = CLK_IGNORE_UNUSED,
 			.ops = &clk_alpha_pll_lucid_evo_ops,
 		},
 	},
@@ -516,6 +517,7 @@ static struct clk_branch gpu_cc_gx_gfx3d_clk = {
 		.enable_mask = BIT(0),
 		.hw.init = &(struct clk_init_data){
 			.name = "gpu_cc_gx_gfx3d_clk",
+			.flags = CLK_IGNORE_UNUSED,
 			.ops = &clk_branch2_ops,
 		},
 	},

@@ -2022,12 +2022,16 @@ out:
 				ret = serdev_device_open(hu->serdev);
 				if (ret) {
 					bt_dev_err(hdev, "failed to open port");
+					clear_bit(QCA_IBS_DISABLED, &qca->flags);
+					wake_up_bit(&qca->flags, QCA_IBS_DISABLED);
 					return ret;
 				}
 			}
 			retries++;
 			goto retry;
 		}
+		clear_bit(QCA_IBS_DISABLED, &qca->flags);
+		wake_up_bit(&qca->flags, QCA_IBS_DISABLED);
 		return ret;
 	}
 

@@ -1253,6 +1253,22 @@ static bool qcom_pcie_link_up(struct dw_pcie *pci)
 	return val & PCI_EXP_LNKSTA_DLLLA;
 }
 
+static int qcom_pcie_phy_init(struct qcom_pcie *pcie)
+{
+	struct qcom_pcie_port *port;
+	int ret;
+
+	if (list_empty(&pcie->ports))
+		return phy_init(pcie->phy);
+
+	list_for_each_entry(port, &pcie->ports, list) {
+		ret = phy_init(port->phy);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 static void qcom_pcie_phy_exit(struct qcom_pcie *pcie)
 {
 	struct qcom_pcie_port *port;
@@ -2003,10 +2019,32 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	if (!pcie)
 		return 0;
 
-	/*
-	 * Set minimum bandwidth required to keep data path functional during
-	 * suspend.
-	 */
+	if (pm_suspend_target_state != PM_SUSPEND_MEM &&
+	    !pcie->cfg->firmware_managed) {
+		/*
+		 * In s2idle on liuqin, all downstream endpoints (WCN6855) are
+		 * already powered down in suspend_late and PCI config/MSI state
+		 * has been saved. Tear down RC + PHY so bi_tcxo (xo.lvl) can
+		 * collapse for CXSD/AOSD deep standby.
+		 */
+		if (!pcie->suspended) {
+			qcom_pcie_host_deinit(&pcie->pci->pp);
+			qcom_pcie_phy_exit(pcie);
+			pcie->suspended = true;
+		}
+
+		if (pcie->icc_mem)
+			icc_set_bw(pcie->icc_mem, 0, 0);
+
+		ret = icc_disable(pcie->icc_cpu);
+		if (ret)
+			dev_err(dev, "Failed to disable CPU-PCIe interconnect path: %d\n", ret);
+
+		if (pcie->use_pm_opp)
+			dev_pm_opp_set_opp(pcie->pci->dev, NULL);
+		return 0;
+	}
+
 	if (pcie->icc_mem) {
 		ret = icc_set_bw(pcie->icc_mem, 0, kBps_to_icc(1));
 		if (ret) {
@@ -2017,40 +2055,11 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		}
 	}
 
-	/*
-	 * Turn OFF the resources only for controllers without active PCIe
-	 * devices. For controllers with active devices, the resources are kept
-	 * ON and the link is expected to be in L0/L1 (sub)states.
-	 *
-	 * Turning OFF the resources for controllers with active PCIe devices
-	 * will trigger access violation during the end of the suspend cycle,
-	 * as kernel tries to access the PCIe devices config space for masking
-	 * MSIs.
-	 *
-	 * Also, it is not desirable to put the link into L2/L3 state as that
-	 * implies VDD supply will be removed and the devices may go into
-	 * powerdown state. This will affect the lifetime of the storage devices
-	 * like NVMe.
-	 */
 	if (!dw_pcie_link_up(pcie->pci)) {
 		qcom_pcie_host_deinit(&pcie->pci->pp);
 		pcie->suspended = true;
 	}
 
-	/*
-	 * Only disable CPU-PCIe interconnect path if the suspend is non-S2RAM.
-	 * Because on some platforms, DBI access can happen very late during the
-	 * S2RAM and a non-active CPU-PCIe interconnect path may lead to NoC
-	 * error.
-	 */
-	if (pm_suspend_target_state != PM_SUSPEND_MEM) {
-		ret = icc_disable(pcie->icc_cpu);
-		if (ret)
-			dev_err(dev, "Failed to disable CPU-PCIe interconnect path: %d\n", ret);
-
-		if (pcie->use_pm_opp)
-			dev_pm_opp_set_opp(pcie->pci->dev, NULL);
-	}
 	return ret;
 }
 
@@ -2069,12 +2078,36 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 			dev_err(dev, "Failed to enable CPU-PCIe interconnect path: %d\n", ret);
 			return ret;
 		}
+		if (pcie->icc_mem)
+			icc_set_bw(pcie->icc_mem, 0, QCOM_PCIE_LINK_SPEED_TO_BW(1));
 	}
 
 	if (pcie->suspended) {
-		ret = qcom_pcie_host_init(&pcie->pci->pp);
+		ret = qcom_pcie_phy_init(pcie);
 		if (ret)
 			return ret;
+
+		ret = qcom_pcie_host_init(&pcie->pci->pp);
+		if (ret) {
+			qcom_pcie_phy_exit(pcie);
+			return ret;
+		}
+
+		ret = dw_pcie_setup_rc(&pcie->pci->pp);
+		if (ret)
+			dev_warn(dev, "dw_pcie_setup_rc failed: %d\n", ret);
+
+		ret = dw_pcie_start_link(pcie->pci);
+		if (ret)
+			dev_warn(dev, "dw_pcie_start_link failed: %d\n", ret);
+
+		ret = dw_pcie_wait_for_link(pcie->pci);
+		if (ret)
+			dev_warn(dev, "dw_pcie_wait_for_link failed: %d\n", ret);
+
+		if (pcie->pci->pp.use_linkup_irq)
+			writel_relaxed(PARF_INT_ALL_LINK_UP | PARF_INT_MSI_DEV_0_7,
+				       pcie->parf + PARF_INT_ALL_MASK);
 
 		pcie->suspended = false;
 	}
