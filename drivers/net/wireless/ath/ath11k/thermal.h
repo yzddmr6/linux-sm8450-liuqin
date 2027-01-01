@@ -17,9 +17,13 @@
 struct ath11k_thermal {
 	struct thermal_cooling_device *cdev;
 	struct completion wmi_sync;
+	/* Serialize thermal WMI commands with firmware teardown. */
+	struct mutex wmi_lock;
+	bool restarting;
 
 	/* protected by conf_mutex */
 	u32 throttle_state;
+	bool throttle_pending;
 	/* temperature value in Celsius degree
 	 * protected by data_lock
 	 */
@@ -29,6 +33,8 @@ struct ath11k_thermal {
 #if IS_REACHABLE(CONFIG_THERMAL)
 int ath11k_thermal_register(struct ath11k_base *ab);
 void ath11k_thermal_unregister(struct ath11k_base *ab);
+void ath11k_thermal_set_restarting(struct ath11k_base *ab, bool restarting);
+void ath11k_thermal_restore(struct ath11k *ar);
 int ath11k_thermal_set_throttling(struct ath11k *ar, u32 throttle_state);
 void ath11k_thermal_event_temperature(struct ath11k *ar, int temperature);
 #else
@@ -38,6 +44,15 @@ static inline int ath11k_thermal_register(struct ath11k_base *ab)
 }
 
 static inline void ath11k_thermal_unregister(struct ath11k_base *ab)
+{
+}
+
+static inline void ath11k_thermal_set_restarting(struct ath11k_base *ab,
+						 bool restarting)
+{
+}
+
+static inline void ath11k_thermal_restore(struct ath11k *ar)
 {
 }
 
