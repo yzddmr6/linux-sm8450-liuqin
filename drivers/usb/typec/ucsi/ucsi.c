@@ -1795,6 +1795,13 @@ static int ucsi_init(struct ucsi *ucsi)
 	int ret;
 	int i;
 
+	/*
+	 * The final CCI read can time out after the ports are registered.
+	 * On retry, keep those ports and just check for a pending event.
+	 */
+	if (ucsi->connector)
+		goto check_cci;
+
 	/* Reset the PPM */
 	ret = ucsi_reset_ppm(ucsi);
 	if (ret) {
@@ -1846,6 +1853,7 @@ static int ucsi_init(struct ucsi *ucsi)
 	ucsi->connector = connector;
 	ucsi->ntfy = ntfy;
 
+check_cci:
 	mutex_lock(&ucsi->ppm_lock);
 	ret = ucsi->ops->read_cci(ucsi, &cci);
 	mutex_unlock(&ucsi->ppm_lock);
