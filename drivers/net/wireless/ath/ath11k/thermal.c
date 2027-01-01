@@ -60,6 +60,12 @@ static const struct thermal_cooling_device_ops ath11k_thermal_ops = {
 	.set_cur_state = ath11k_thermal_set_cur_throttle_state,
 };
 
+static bool ath11k_thermal_stopping(struct ath11k_base *ab)
+{
+	return test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags) ||
+	       test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags);
+}
+
 static ssize_t ath11k_thermal_show_temp(struct device *dev,
 					struct device_attribute *attr,
 					char *buf)
@@ -69,10 +75,16 @@ static ssize_t ath11k_thermal_show_temp(struct device *dev,
 	unsigned long time_left;
 
 	mutex_lock(&ar->conf_mutex);
+	mutex_lock(&ar->thermal.wmi_lock);
 
 	/* Can't get temperature when the card is off */
-	if (ar->state != ATH11K_STATE_ON) {
+	if (ar->state != ATH11K_STATE_ON || ar->thermal.restarting) {
 		ret = -ENETDOWN;
+		goto out;
+	}
+
+	if (ath11k_thermal_stopping(ar->ab)) {
+		ret = -ESHUTDOWN;
 		goto out;
 	}
 
@@ -83,13 +95,19 @@ static ssize_t ath11k_thermal_show_temp(struct device *dev,
 		goto out;
 	}
 
-	if (test_bit(ATH11K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags)) {
+	if (ath11k_thermal_stopping(ar->ab)) {
 		ret = -ESHUTDOWN;
 		goto out;
 	}
 
 	time_left = wait_for_completion_timeout(&ar->thermal.wmi_sync,
 						ATH11K_THERMAL_SYNC_TIMEOUT_HZ);
+	/* Crash recovery can complete the wait without a temperature event. */
+	if (ath11k_thermal_stopping(ar->ab)) {
+		ret = -ESHUTDOWN;
+		goto out;
+	}
+
 	if (!time_left) {
 		ath11k_warn(ar->ab, "failed to synchronize thermal read\n");
 		ret = -ETIMEDOUT;
@@ -103,6 +121,7 @@ static ssize_t ath11k_thermal_show_temp(struct device *dev,
 	/* display in millidegree Celsius */
 	ret = sysfs_emit(buf, "%d\n", temperature * 1000);
 out:
+	mutex_unlock(&ar->thermal.wmi_lock);
 	mutex_unlock(&ar->conf_mutex);
 	return ret;
 }
@@ -132,8 +151,17 @@ int ath11k_thermal_set_throttling(struct ath11k *ar, u32 throttle_state)
 
 	lockdep_assert_held(&ar->conf_mutex);
 
-	if (ar->state != ATH11K_STATE_ON)
-		return 0;
+	mutex_lock(&ar->thermal.wmi_lock);
+	if (test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags)) {
+		ret = -ESHUTDOWN;
+		goto out;
+	}
+
+	if (ar->state != ATH11K_STATE_ON || ar->thermal.restarting ||
+	    test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags)) {
+		ar->thermal.throttle_pending = true;
+		goto out;
+	}
 
 	memset(&param, 0, sizeof(param));
 	param.pdev_id = ar->pdev->pdev_id;
@@ -150,9 +178,54 @@ int ath11k_thermal_set_throttling(struct ath11k *ar, u32 throttle_state)
 	if (ret) {
 		ath11k_warn(ab, "failed to send thermal mitigation duty cycle %u ret %d\n",
 			    throttle_state, ret);
+	} else {
+		ar->thermal.throttle_pending = false;
 	}
 
+out:
+	mutex_unlock(&ar->thermal.wmi_lock);
 	return ret;
+}
+
+void ath11k_thermal_set_restarting(struct ath11k_base *ab, bool restarting)
+{
+	struct ath11k *ar;
+	int i;
+
+	lockdep_assert_held(&ab->core_lock);
+
+	/* Drain thermal WMI users before detach. Avoid conf_mutex here,
+	 * since mac_op_start() can hold it while waiting for recovery.
+	 */
+	for (i = 0; i < ab->num_radios; i++) {
+		ar = ab->pdevs[i].ar;
+		if (!ar)
+			continue;
+
+		mutex_lock(&ar->thermal.wmi_lock);
+		ar->thermal.restarting = restarting;
+		mutex_unlock(&ar->thermal.wmi_lock);
+	}
+}
+
+void ath11k_thermal_restore(struct ath11k *ar)
+{
+	u32 state;
+
+	lockdep_assert_held(&ar->conf_mutex);
+
+	if (ar->state != ATH11K_STATE_ON)
+		return;
+
+	state = ar->thermal.throttle_state;
+	if (!state && !ar->thermal.throttle_pending)
+		return;
+
+	/* A radio down/up can keep the old firmware limit even when the
+	 * latest request is zero. Keep it pending until a successful send.
+	 */
+	ar->thermal.throttle_pending = true;
+	ath11k_thermal_set_throttling(ar, state);
 }
 
 int ath11k_thermal_register(struct ath11k_base *ab)
@@ -221,10 +294,11 @@ void ath11k_thermal_unregister(struct ath11k_base *ab)
 	for (i = 0; i < ab->num_radios; i++) {
 		pdev = &ab->pdevs[i];
 		ar = pdev->ar;
-		if (!ar)
+		if (!ar || !ar->thermal.cdev)
 			continue;
 
 		sysfs_remove_link(&ar->hw->wiphy->dev.kobj, "cooling_device");
 		thermal_cooling_device_unregister(ar->thermal.cdev);
+		ar->thermal.cdev = NULL;
 	}
 }

@@ -2107,6 +2107,7 @@ static int ath11k_core_start(struct ath11k_base *ab)
 err_reo_cleanup:
 	ath11k_dp_pdev_reo_cleanup(ab);
 err_mac_destroy:
+	ath11k_thermal_unregister(ab);
 	ath11k_mac_destroy(ab);
 err_hif_stop:
 	ath11k_hif_stop(ab);
@@ -2185,11 +2186,13 @@ int ath11k_core_qmi_firmware_ready(struct ath11k_base *ab)
 		goto err_core_stop;
 	}
 	ath11k_hif_irq_enable(ab);
+	ath11k_thermal_set_restarting(ab, false);
 	mutex_unlock(&ab->core_lock);
 
 	return 0;
 
 err_core_stop:
+	ath11k_thermal_unregister(ab);
 	ath11k_core_stop(ab);
 	ath11k_mac_destroy(ab);
 err_dp_free:
@@ -2206,7 +2209,8 @@ static int ath11k_core_reconfigure_on_crash(struct ath11k_base *ab)
 	int ret;
 
 	mutex_lock(&ab->core_lock);
-	ath11k_thermal_unregister(ab);
+	/* A warm restart keeps the registered wiphy and its cooling device. */
+	ath11k_thermal_set_restarting(ab, true);
 	ath11k_dp_pdev_free(ab);
 	ath11k_spectral_deinit(ab);
 	ath11k_ce_cleanup_pipes(ab);
