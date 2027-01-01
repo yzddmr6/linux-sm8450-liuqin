@@ -94,6 +94,7 @@ static const u8 nanosic_version_command[NANOSIC_VERSION_COMMAND_LEN] = {
 #define NANOSIC_CAPS_RETRIES		2
 #define NANOSIC_CAPS_QUIET_MS		2500
 #define NANOSIC_CAPS_SETTLE_MS		100
+#define NANOSIC_CAPS_REPLAY_MS		1000
 
 static const u8 nanosic_caps_command[2][NANOSIC_VERSION_COMMAND_LEN] = {
 	{ 0x4c, 0x32, 0x00, 0x4e, 0x31, 0x80, 0x38, 0x26, 0x01, 0x00, 0x5e },
@@ -485,6 +486,7 @@ struct nanosic {
 	unsigned int caps_retries;
 	bool caps_pending;
 	bool caps_detached;
+	bool caps_resume_replay;
 
 	int data_irq;
 	bool data_irq_wake_enabled;
@@ -701,6 +703,19 @@ static void nanosic_caps_work(struct work_struct *work)
 	/* A nonzero retry count lets the same request restart after an error. */
 	if (!ret)
 		nano->caps_retries = 0;
+	if (nano->caps_resume_replay) {
+		nano->caps_resume_replay = false;
+		/*
+		 * The bridge may acknowledge a write while the keyboard is
+		 * still waking. Repeat ON once without extending caps_due,
+		 * so a new LED report can replace the delayed write.
+		 */
+		if (!ret && nano->caps_wanted == 1) {
+			mod_delayed_work(system_freezable_wq, &nano->caps_work,
+					 msecs_to_jiffies(NANOSIC_CAPS_REPLAY_MS));
+			return;
+		}
+	}
 	nano->caps_pending = false;
 }
 
@@ -795,6 +810,7 @@ static void nanosic_caps_presence(struct nanosic *nano,
 			return;
 		if (!(p[9] & BIT(0))) {
 			nano->caps_detached = true;
+			nano->caps_resume_replay = false;
 			return;
 		}
 	} else {
@@ -1113,6 +1129,7 @@ static int nanosic_hid_output_report(struct hid_device *hid, u8 *buf, size_t len
 
 	guard(mutex)(&nano->lock);
 	if (nano->caps_wanted != caps || (!nano->caps_pending && nano->caps_retries)) {
+		nano->caps_resume_replay = false;
 		nano->caps_wanted = caps;
 		nanosic_caps_queue(nano, 10);
 	}
@@ -1352,6 +1369,7 @@ static int nanosic_suspend(struct device *dev)
 	 */
 	scoped_guard(mutex, &nano->lock) {
 		WRITE_ONCE(nano->suspended, true);
+		nano->caps_resume_replay = false;
 		gpiod_set_value_cansleep(nano->wake_gpio, 0);
 		nano->awake = false;
 	}
@@ -1372,6 +1390,7 @@ restore_runtime:
 	scoped_guard(mutex, &nano->lock) {
 		WRITE_ONCE(nano->suspended, false);
 		nanosic_wake(nano);
+		nano->caps_resume_replay = nano->caps_wanted == 1;
 		nanosic_caps_queue(nano, NANOSIC_CAPS_SETTLE_MS);
 		if (nano->data_pending) {
 			nano->data_pending = false;
@@ -1397,6 +1416,7 @@ static int nanosic_resume(struct device *dev)
 	scoped_guard(mutex, &nano->lock) {
 		WRITE_ONCE(nano->suspended, false);
 		nanosic_wake(nano);
+		nano->caps_resume_replay = nano->caps_wanted == 1;
 		nanosic_caps_queue(nano, NANOSIC_CAPS_SETTLE_MS);
 		if (nano->data_pending) {
 			nano->data_pending = false;
