@@ -7,9 +7,8 @@
  * HID-over-I2C device: there is no HID descriptor register and no __HID_I2C
  * command set. What it does speak is a private fixed-length framing whose
  * payload is a run of plain HID input reports, each starting with its own
- * report ID. So everything above the framing already is HID, and the only job
- * left for a driver is to unwrap frames and hand the reports to the HID core -
- * which is exactly the shape of a transport driver.
+ * report ID. The driver unwraps these reports for HID core and translates
+ * the Caps Lock output bit into a keypad management command.
  *
  * Four virtual HID devices are created rather than one, because the touchpad
  * report descriptor contains Contact ID: hid_scan_input_usage() then puts that
@@ -86,6 +85,20 @@
 
 static const u8 nanosic_version_command[NANOSIC_VERSION_COMMAND_LEN] = {
 	0x4c, 0x32, 0x00, 0x4f, 0x30, 0x80, 0x18, 0x01, 0x00, 0x18,
+};
+
+/*
+ * WN8030 commands documented by Erwin in liuqin-nixos, patch 0510.
+ * Each row includes the register byte, LED state, trailer and zero padding.
+ */
+#define NANOSIC_CAPS_RETRIES		2
+#define NANOSIC_CAPS_QUIET_MS		2500
+#define NANOSIC_CAPS_SETTLE_MS		100
+#define NANOSIC_CAPS_REPLAY_MS		1000
+
+static const u8 nanosic_caps_command[2][NANOSIC_VERSION_COMMAND_LEN] = {
+	{ 0x4c, 0x32, 0x00, 0x4e, 0x31, 0x80, 0x38, 0x26, 0x01, 0x00, 0x5e },
+	{ 0x4c, 0x32, 0x00, 0x4e, 0x31, 0x80, 0x38, 0x26, 0x01, 0x01, 0x5f },
 };
 
 /* Report IDs, which double as the framing's subpacket tags. */
@@ -423,9 +436,8 @@ static const struct nanosic_hid_info nanosic_hid_info[NANOSIC_HID_COUNT] = {
  * is fixed per report ID; report_len is what gets injected. The two differ for
  * the consumer report, which the bridge pads to five bytes while the descriptor
  * above declares three - handing the HID core the extra two only earns a
- * truncation warning on every media key. dest is -1 for the vendor-diagnostic
- * reports, which have no consumer here and are skipped over so that a report
- * behind them in the same frame still gets parsed.
+ * truncation warning on every media key. dest is -1 for vendor reports, which
+ * can carry folio status but are never injected into the HID core.
  */
 struct nanosic_packet {
 	u8 id;
@@ -448,6 +460,7 @@ enum nanosic_i2c_operation {
 	NANOSIC_I2C_DATA_READ,
 	NANOSIC_I2C_VERSION_WRITE,
 	NANOSIC_I2C_VERSION_READ,
+	NANOSIC_I2C_CAPS_WRITE,
 };
 
 struct nanosic {
@@ -464,6 +477,16 @@ struct nanosic {
 	bool awake;
 	bool suspended;
 	bool data_pending;
+
+	/* LED state and the earliest safe write time, protected by lock. */
+	struct delayed_work caps_work;
+	unsigned long caps_due;
+	unsigned long caps_last_input;
+	int caps_wanted;		/* -1 until the first keyboard LED report */
+	unsigned int caps_retries;
+	bool caps_pending;
+	bool caps_detached;
+	bool caps_resume_replay;
 
 	int data_irq;
 	bool data_irq_wake_enabled;
@@ -548,6 +571,8 @@ static const char *nanosic_i2c_operation_name(enum nanosic_i2c_operation operati
 		return "version-write";
 	case NANOSIC_I2C_VERSION_READ:
 		return "version-read";
+	case NANOSIC_I2C_CAPS_WRITE:
+		return "caps-write";
 	default:
 		return "none";
 	}
@@ -615,6 +640,85 @@ static int nanosic_write_version_command(struct nanosic *nano)
 				    NANOSIC_I2C_VERSION_WRITE);
 }
 
+/* Keep the power-on or reattach delay even if a new LED report arrives. */
+static void nanosic_caps_queue(struct nanosic *nano, unsigned int delay_ms)
+{
+	unsigned long now = jiffies;
+	unsigned long due = now + msecs_to_jiffies(delay_ms);
+
+	lockdep_assert_held(&nano->lock);
+
+	if (time_after(due, nano->caps_due))
+		nano->caps_due = due;
+	if (nano->caps_wanted < 0 || nano->suspended || nano->caps_detached)
+		return;
+
+	nano->caps_pending = true;
+	nano->caps_retries = 0;
+	mod_delayed_work(system_freezable_wq, &nano->caps_work, nano->caps_due - now);
+}
+
+static void nanosic_caps_work(struct work_struct *work)
+{
+	struct nanosic *nano = container_of(to_delayed_work(work),
+					    struct nanosic, caps_work);
+	struct i2c_msg msg = {
+		.addr = nano->client->addr,
+		.len = sizeof(nanosic_caps_command[0]),
+	};
+	unsigned long now;
+	bool awake;
+	int ret;
+
+	guard(mutex)(&nano->lock);
+	if (!nano->caps_pending || nano->suspended || nano->caps_detached)
+		return;
+
+	/* A newer request may have moved the deadline while we waited. */
+	now = jiffies;
+	if (time_before(now, nano->caps_due)) {
+		mod_delayed_work(system_freezable_wq, &nano->caps_work,
+				 nano->caps_due - now);
+		return;
+	}
+
+	awake = nano->awake;
+	nanosic_wake(nano);
+	if (!awake)
+		usleep_range(NANOSIC_I2C_RETRY_US, NANOSIC_I2C_RETRY_US + 500);
+
+	msg.buf = (u8 *)nanosic_caps_command[nano->caps_wanted];
+	ret = nanosic_i2c_transfer(nano, &msg, 1, NANOSIC_I2C_CAPS_WRITE);
+	if (ret && nano->caps_retries < NANOSIC_CAPS_RETRIES) {
+		unsigned long delay;
+
+		nano->caps_retries++;
+		delay = msecs_to_jiffies(50 * nano->caps_retries);
+
+		nano->caps_due = jiffies + delay;
+		mod_delayed_work(system_freezable_wq, &nano->caps_work, delay);
+		return;
+	}
+
+	/* A nonzero retry count lets the same request restart after an error. */
+	if (!ret)
+		nano->caps_retries = 0;
+	if (nano->caps_resume_replay) {
+		nano->caps_resume_replay = false;
+		/*
+		 * The bridge may acknowledge a write while the keyboard is
+		 * still waking. Repeat ON once without extending caps_due,
+		 * so a new LED report can replace the delayed write.
+		 */
+		if (!ret && nano->caps_wanted == 1) {
+			mod_delayed_work(system_freezable_wq, &nano->caps_work,
+					 msecs_to_jiffies(NANOSIC_CAPS_REPLAY_MS));
+			return;
+		}
+	}
+	nano->caps_pending = false;
+}
+
 static void nanosic_reset_bridge(struct nanosic *nano)
 {
 	lockdep_assert_held(&nano->lock);
@@ -625,6 +729,7 @@ static void nanosic_reset_bridge(struct nanosic *nano)
 	gpiod_set_value_cansleep(nano->reset_gpio, 0);
 	msleep(NANOSIC_RESET_READY_MS);
 	nano->reset_recovery_count++;
+	nanosic_caps_queue(nano, NANOSIC_CAPS_SETTLE_MS);
 }
 
 static bool nanosic_version_error_needs_reset(int ret)
@@ -687,6 +792,40 @@ static int nanosic_extract_firmware_version(const u8 *frame, size_t len,
 	return -ENOMSG;
 }
 
+/*
+ * A disconnected status suppresses writes until a connected status or real
+ * input arrives. If both status reports are missing, refresh a lit LED on
+ * the first input after a pause. Ignore heartbeats and unrelated replies.
+ */
+static void nanosic_caps_presence(struct nanosic *nano,
+				  const struct nanosic_packet *pkt, const u8 *p)
+{
+	unsigned long quiet = msecs_to_jiffies(NANOSIC_CAPS_QUIET_MS);
+	bool replay = nano->caps_detached;
+
+	lockdep_assert_held(&nano->lock);
+
+	if (pkt->dest < 0) {
+		if (pkt->wire_len <= 9 || p[2] != 0x38 || p[3] != 0x80 || p[4] != 0xa2)
+			return;
+		if (!(p[9] & BIT(0))) {
+			nano->caps_detached = true;
+			nano->caps_resume_replay = false;
+			return;
+		}
+	} else {
+		if (!nano->caps_pending && (nano->caps_wanted == 1 || nano->caps_retries) &&
+		    time_after(jiffies, nano->caps_last_input + quiet))
+			replay = true;
+		nano->caps_last_input = jiffies;
+	}
+
+	if (replay) {
+		nano->caps_detached = false;
+		nanosic_caps_queue(nano, NANOSIC_CAPS_SETTLE_MS);
+	}
+}
+
 static void nanosic_parse_frame(struct nanosic *nano, u8 *frame, size_t len)
 {
 	struct device *dev = &nano->client->dev;
@@ -738,6 +877,8 @@ static void nanosic_parse_frame(struct nanosic *nano, u8 *frame, size_t len)
 			return;
 		}
 		nano->valid_report_count++;
+
+		nanosic_caps_presence(nano, pkt, p);
 
 		if (pkt->dest >= 0) {
 			ret = hid_input_report(nano->hid[pkt->dest],
@@ -970,12 +1111,32 @@ static int nanosic_hid_raw_request(struct hid_device *hid,
 }
 
 /*
- * No output_report and no writable raw_request: the keyboard descriptor
- * declares the five boot-protocol LEDs, but no command for setting them is
- * known on the downstream side of the bridge, and the vendor driver never sent
- * one either. Caps Lock therefore has no indicator; the alternative would be
- * guessing at bytes to write onto the bus.
+ * hidinput_led_worker renders report 05 in process context. Keep the
+ * generic request path intact for the touchpad's feature report.
  */
+static int nanosic_hid_output_report(struct hid_device *hid, u8 *buf, size_t len)
+{
+	struct nanosic *nano = dev_get_drvdata(hid->dev.parent);
+	int caps;
+
+	if (hid != nano->hid[NANOSIC_HID_KEYBOARD] ||
+	    nano->client->addr != nanosic_caps_command[0][0])
+		return -EOPNOTSUPP;
+	if (len != 2 || buf[0] != NANOSIC_ID_KEYBOARD || (buf[1] & 0xe0))
+		return -EINVAL;
+
+	caps = !!(buf[1] & BIT(1));
+
+	guard(mutex)(&nano->lock);
+	if (nano->caps_wanted != caps || (!nano->caps_pending && nano->caps_retries)) {
+		nano->caps_resume_replay = false;
+		nano->caps_wanted = caps;
+		nanosic_caps_queue(nano, 10);
+	}
+
+	return len;
+}
+
 static const struct hid_ll_driver nanosic_hid_ll_driver = {
 	.start = nanosic_hid_start,
 	.stop = nanosic_hid_stop,
@@ -983,6 +1144,7 @@ static const struct hid_ll_driver nanosic_hid_ll_driver = {
 	.close = nanosic_hid_close,
 	.parse = nanosic_hid_parse,
 	.raw_request = nanosic_hid_raw_request,
+	.output_report = nanosic_hid_output_report,
 };
 
 static void nanosic_destroy_hid(void *data)
@@ -1037,6 +1199,8 @@ static void nanosic_power_off(void *data)
 {
 	struct nanosic *nano = data;
 
+	/* devres has already removed the IRQ and disconnected all HID clients. */
+	disable_delayed_work_sync(&nano->caps_work);
 	cancel_delayed_work_sync(&nano->idle_work);
 	gpiod_set_value_cansleep(nano->wake_gpio, 0);
 	gpiod_set_value_cansleep(nano->reset_gpio, 1);
@@ -1122,6 +1286,8 @@ static int nanosic_probe(struct i2c_client *client)
 		return ret;
 
 	INIT_DELAYED_WORK(&nano->idle_work, nanosic_idle_work);
+	INIT_DELAYED_WORK(&nano->caps_work, nanosic_caps_work);
+	nano->caps_wanted = -1;
 
 	/*
 	 * Only these two lines and the rail. The hall GPIOs stay with
@@ -1153,6 +1319,10 @@ static int nanosic_probe(struct i2c_client *client)
 	ret = devm_add_action_or_reset(dev, nanosic_power_off, nano);
 	if (ret)
 		return ret;
+
+	/* Defer initial LED reports until the bridge has had time to boot. */
+	nano->caps_due = jiffies + msecs_to_jiffies(1000);
+	nano->caps_last_input = jiffies;
 
 	/* The HID devices must exist before an interrupt can feed them. */
 	ret = nanosic_register_hid(nano);
@@ -1199,9 +1369,11 @@ static int nanosic_suspend(struct device *dev)
 	 */
 	scoped_guard(mutex, &nano->lock) {
 		WRITE_ONCE(nano->suspended, true);
+		nano->caps_resume_replay = false;
 		gpiod_set_value_cansleep(nano->wake_gpio, 0);
 		nano->awake = false;
 	}
+	cancel_delayed_work_sync(&nano->caps_work);
 	cancel_delayed_work_sync(&nano->idle_work);
 
 	if (!device_may_wakeup(dev))
@@ -1218,6 +1390,8 @@ restore_runtime:
 	scoped_guard(mutex, &nano->lock) {
 		WRITE_ONCE(nano->suspended, false);
 		nanosic_wake(nano);
+		nano->caps_resume_replay = nano->caps_wanted == 1;
+		nanosic_caps_queue(nano, NANOSIC_CAPS_SETTLE_MS);
 		if (nano->data_pending) {
 			nano->data_pending = false;
 			nanosic_receive_frame(nano);
@@ -1242,6 +1416,8 @@ static int nanosic_resume(struct device *dev)
 	scoped_guard(mutex, &nano->lock) {
 		WRITE_ONCE(nano->suspended, false);
 		nanosic_wake(nano);
+		nano->caps_resume_replay = nano->caps_wanted == 1;
+		nanosic_caps_queue(nano, NANOSIC_CAPS_SETTLE_MS);
 		if (nano->data_pending) {
 			nano->data_pending = false;
 			nanosic_receive_frame(nano);
